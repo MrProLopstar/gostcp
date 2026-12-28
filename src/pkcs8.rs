@@ -26,9 +26,10 @@ pub fn encode_private_key_pkcs8(key: &PrivateKey) -> Vec<u8> {
 }
 
 fn curve_hash_oid(curve: Curve) -> &'static str {
-    match curve {
-        Curve::P256A => "1.2.643.7.1.1.2.2",
-        Curve::P512A => "1.2.643.7.1.1.2.3",
+    if curve.is_256() {
+        "1.2.643.7.1.1.2.2"
+    } else {
+        "1.2.643.7.1.1.2.3"
     }
 }
 
@@ -42,8 +43,22 @@ pub fn decode_private_key_pkcs8(der_bytes: &[u8]) -> Result<PrivateKey, String> 
     let alg = expect(parts[1], 0x30, "privateKeyAlgorithm")?;
     let alg_parts = der::children(alg.content)?;
     let key_oid = der::tlv_oid(*alg_parts.first().ok_or("PKCS#8: empty algorithm")?)?;
-    let curve = Curve::from_key_oid(&key_oid)
-        .ok_or_else(|| format!("PKCS#8: unsupported key algorithm {}", key_oid))?;
+    let mut param_oid = None;
+    if let Some(params) = alg_parts.get(1) {
+        if params.tag == 0x30 {
+            if let Some(first) = der::children(params.content)?.first() {
+                if first.tag == 0x06 {
+                    param_oid = Some(der::oid_to_string(first.content)?);
+                }
+            }
+        }
+    }
+    let curve = Curve::from_key_and_params(&key_oid, param_oid.as_deref()).ok_or_else(|| {
+        format!(
+            "PKCS#8: unsupported key algorithm {} (params {:?})",
+            key_oid, param_oid
+        )
+    })?;
     let priv_oct = expect(parts[2], 0x04, "privateKey")?;
     let mut raw: &[u8] = priv_oct.content;
     // Handle both raw little-endian and the LEGACY_PK_WRAP inner OCTET STRING.

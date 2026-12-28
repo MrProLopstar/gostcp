@@ -58,9 +58,10 @@ fn attribute(oid: &str, values: Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 fn curve_hash(curve: Curve) -> HashAlg {
-    match curve {
-        Curve::P256A => HashAlg::Streebog256,
-        Curve::P512A => HashAlg::Streebog512,
+    if curve.is_256() {
+        HashAlg::Streebog256
+    } else {
+        HashAlg::Streebog512
     }
 }
 
@@ -327,8 +328,6 @@ pub fn verify(
         idx += 1;
         let sa_parts = der::children(sig_alg_tlv.content)?;
         let sig_oid = der::tlv_oid(*sa_parts.first().ok_or("CMS: empty sig alg")?)?;
-        let curve = Curve::from_sig_oid(&sig_oid)
-            .ok_or_else(|| format!("CMS: unsupported signature algorithm {}", sig_oid))?;
 
         // signature
         let sig_oct = expect(
@@ -363,8 +362,12 @@ pub fn verify(
             );
         }
         let cert = signer_cert.unwrap();
-        if cert.public_key.curve != curve {
-            return Err("CMS: signature algorithm does not match signer certificate key".into());
+        let curve = cert.public_key.curve;
+        if !curve.accepts_sig_oid(&sig_oid) {
+            return Err(format!(
+                "CMS: signature algorithm {} is not valid for the signer certificate key",
+                sig_oid
+            ));
         }
         let expected_hash = curve_hash(curve);
         if hash != expected_hash {
@@ -480,6 +483,280 @@ fn verify_signing_cert_v2(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// CMS EnvelopedData (CryptoPro key transport + GOST 28147-89 CFB)
+// ---------------------------------------------------------------------------
+
+/// id-Gost28147-89 (content encryption cipher OID, "gost89")
+pub const OID_GOST28147_89: &str = "1.2.643.2.2.21";
+/// id-Gost28147-89-CryptoPro-A-ParamSet
+pub const OID_GOST28147_CRYPTOPRO_A: &str = "1.2.643.2.2.31.1";
+/// id-tc26-gost-28147-param-Z (the S-box also used by GOST R 34.12-2015 Magma)
+pub const OID_GOST28147_PARAM_Z: &str = "1.2.643.7.1.2.5.1.1";
+
+use crate::gost::gost89::{
+    key_unwrap, key_wrap, Gost89Cfb, SubstBlock, SBOX_CRYPTOPRO_A, SBOX_TC26_Z,
+};
+use crate::gost::vko::vko_key;
+
+fn sbox_for_param_oid(oid: &str) -> Option<SubstBlock> {
+    match oid {
+        OID_GOST28147_PARAM_Z => Some(SBOX_TC26_Z),
+        OID_GOST28147_CRYPTOPRO_A => Some(SBOX_CRYPTOPRO_A),
+        _ => None,
+    }
+}
+
+/// Build GOST_KEY_TRANSPORT (CryptoPro key transport / KEG, 2012 keys).
+///
+/// ```text
+/// GOST_KEY_TRANSPORT ::= SEQUENCE {
+///   key_info            SEQUENCE { encrypted_key OCTET STRING(32), imit OCTET STRING(4) },
+///   key_agreement_info [0] SEQUENCE {
+///     cipher    OBJECT IDENTIFIER,             -- id-tc26-gost-28147-param-Z
+///     ephem_key [0] IMPLICIT SubjectPublicKeyInfo,
+///     eph_iv    OCTET STRING (8)               -- UKM
+///   }
+/// }
+/// ```
+fn build_gkt(recipient: &Certificate, key: &[u8; 32], ukm: &[u8; 8]) -> Result<Vec<u8>, String> {
+    let eph = PrivateKey::generate(recipient.public_key.curve)?;
+    let shared = vko_key(&eph, &recipient.public_key, ukm)?;
+    let wrapped = key_wrap(&SBOX_TC26_Z, &shared, ukm, key);
+    let key_info = der::seq(&[
+        der::octet_string(&wrapped[8..40]),
+        der::octet_string(&wrapped[40..44]),
+    ]);
+    let spki = crate::x509::encode_spki(&eph.public_key());
+    let spki_tlv = parse_one(&spki)?;
+    let agreement = der::ctx(
+        0,
+        true,
+        &der::concat(&[
+            der::oid(OID_GOST28147_PARAM_Z),
+            tlv(0xa0, spki_tlv.content), // [0] IMPLICIT SubjectPublicKeyInfo
+            der::octet_string(ukm),
+        ]),
+    );
+    Ok(der::seq(&[key_info, agreement]))
+}
+
+/// CryptoPro CSP encrypts CMS content with GOST 28147-89 CFB and the
+/// CryptoPro-A parameter set regardless of the recipient key curve, so we do
+/// the same. (Our decryptor also accepts param Z.)
+const CONTENT_PARAM_OID: &str = OID_GOST28147_CRYPTOPRO_A;
+
+/// Encrypt data for a recipient certificate with random content key/IV/UKM.
+pub fn encrypt(recipient: &Certificate, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut content_key = [0u8; 32];
+    let mut iv = [0u8; 8];
+    let mut ukm = [0u8; 8];
+    getrandom::fill(&mut content_key).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut iv).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut ukm).map_err(|e| e.to_string())?;
+    encrypt_with(recipient, data, &content_key, &iv, &ukm)
+}
+
+/// Deterministic variant (used by tests and reproducible builds).
+pub fn encrypt_with(
+    recipient: &Certificate,
+    data: &[u8],
+    content_key: &[u8; 32],
+    iv: &[u8; 8],
+    ukm: &[u8; 8],
+) -> Result<Vec<u8>, String> {
+    // Content is encrypted with GOST 28147-89 CFB and CryptoPro key meshing.
+    let param_oid = CONTENT_PARAM_OID;
+    let sbox = sbox_for_param_oid(param_oid).unwrap();
+    let mut cfb = Gost89Cfb::new(sbox, content_key, *iv);
+    let ciphertext = cfb.process(data, true);
+
+    let gkt = build_gkt(recipient, content_key, ukm)?;
+
+    // KeyTransRecipientInfo (RecipientInfo CHOICE: ktri is untagged)
+    let ktri = der::seq(&[
+        der::integer_u64(0),
+        der::seq(&[
+            recipient.issuer.raw.clone(),
+            der::integer_pos(&recipient.serial),
+        ]),
+        crate::x509::key_algorithm_identifier(&recipient.public_key),
+        der::octet_string(&gkt),
+    ]);
+
+    // AlgorithmIdentifier { gost89, GOST_CIPHER_PARAMS { iv, paramSet } }
+    let cipher_params = der::seq(&[der::octet_string(iv), der::oid(param_oid)]);
+    let content_alg = der::seq(&[der::oid(OID_GOST28147_89), cipher_params]);
+    let enc_content_info = der::seq(&[
+        der::oid(OID_DATA),
+        content_alg,
+        tlv(0x80, &ciphertext), // encryptedContent [0] IMPLICIT OCTET STRING
+    ]);
+
+    let enveloped = der::seq(&[
+        der::integer_u64(0),
+        der::set(&[ktri]),
+        enc_content_info,
+    ]);
+    Ok(der::seq(&[
+        der::oid(OID_ENVELOPED_DATA),
+        der::ctx(0, true, &enveloped),
+    ]))
+}
+
+fn decrypt_gkt(private_key: &PrivateKey, gkt: &[u8]) -> Result<[u8; 32], String> {
+    let (outer, _) = der::parse_ber_tlv(gkt)?;
+    expect(outer, 0x30, "GOST_KEY_TRANSPORT")?;
+    let parts = der::ber_children(outer.content)?;
+    if parts.len() < 2 {
+        return Err("GKT: too few fields".into());
+    }
+    let ki = der::ber_children(expect(parts[0], 0x30, "key_info")?.content)?;
+    if ki.len() < 2 {
+        return Err("GKT: bad key_info".into());
+    }
+    let encrypted_key = der::expect(ki[0], 0x04, "encrypted_key")?.content;
+    let imit = der::expect(ki[1], 0x04, "imit")?.content;
+
+    let agreement = parts[1];
+    if agreement.tag != 0xa0 {
+        return Err("GKT: key_agreement_info [0] is missing".into());
+    }
+    let ag = der::ber_children(agreement.content)?;
+    let mut cipher_oid: Option<String> = None;
+    let mut ephem_content: Option<&[u8]> = None;
+    let mut eph_iv: Option<&[u8]> = None;
+    for t in ag {
+        match t.tag {
+            0x06 => cipher_oid = Some(der::oid_to_string(t.content)?),
+            0xa0 => ephem_content = Some(t.content),
+            0x30 if ephem_content.is_none() => ephem_content = Some(t.content),
+            0x04 => eph_iv = Some(t.content),
+            _ => {}
+        }
+    }
+    let cipher_oid = cipher_oid.ok_or("GKT: no cipher OID")?;
+    let sbox = sbox_for_param_oid(&cipher_oid)
+        .ok_or_else(|| format!("GKT: unsupported key wrap cipher {}", cipher_oid))?;
+    let ephem = crate::x509::decode_spki_implicit(ephem_content.ok_or("GKT: no ephemeral key")?)?;
+    let eph_iv = eph_iv.ok_or("GKT: no eph_iv")?;
+    if eph_iv.len() != 8 || encrypted_key.len() != 32 || imit.len() != 4 {
+        return Err("GKT: unexpected field length".into());
+    }
+    let mut wrapped = [0u8; 44];
+    wrapped[0..8].copy_from_slice(eph_iv);
+    wrapped[8..40].copy_from_slice(encrypted_key);
+    wrapped[40..44].copy_from_slice(imit);
+    let shared = vko_key(private_key, &ephem, eph_iv)?;
+    key_unwrap(&sbox, &shared, &wrapped)
+        .ok_or_else(|| "GKT: key unwrap failed (MAC mismatch or wrong key)".to_string())
+}
+
+fn decrypt_ktri(private_key: &PrivateKey, ktri_content: &[u8]) -> Result<[u8; 32], String> {
+    let fields = der::ber_children(ktri_content)?;
+    if fields.len() < 4 {
+        return Err("KTRI: too few fields".into());
+    }
+    let enc_key = der::expect(fields[3], 0x04, "encryptedKey")?;
+    decrypt_gkt(private_key, enc_key.content)
+}
+
+/// Decrypt a CMS EnvelopedData message. Tries every KeyTransRecipientInfo
+/// until one unwraps with the given private key.
+pub fn decrypt(private_key: &PrivateKey, cms_der: &[u8]) -> Result<Vec<u8>, String> {
+    let (outer, _) = der::parse_ber_tlv(cms_der)?;
+    expect(outer, 0x30, "ContentInfo")?;
+    let ci = der::ber_children(outer.content)?;
+    if ci.len() < 2 {
+        return Err("CMS: bad ContentInfo".into());
+    }
+    let content_type = der::tlv_oid(ci[0])?;
+    if content_type != OID_ENVELOPED_DATA {
+        return Err(format!(
+            "CMS: not EnvelopedData (content type {})",
+            content_type
+        ));
+    }
+    let inner_wrap = ci[1];
+    if inner_wrap.tag != 0xa0 {
+        return Err("CMS: bad EnvelopedData wrapper".into());
+    }
+    let (env_tlv, _) = der::parse_ber_tlv(inner_wrap.content)?;
+    expect(env_tlv, 0x30, "EnvelopedData")?;
+    let env = der::ber_children(env_tlv.content)?;
+    if env.len() < 3 {
+        return Err("CMS: EnvelopedData too short".into());
+    }
+    let recipient_infos = expect(env[1], 0x31, "recipientInfos")?;
+    let enc_content_info = expect(env[2], 0x30, "EncryptedContentInfo")?;
+
+    let mut session_key: Option<[u8; 32]> = None;
+    let mut last_err = String::from("no KeyTransRecipientInfo found");
+    for ri in der::ber_children(recipient_infos.content)? {
+        // RecipientInfo CHOICE: ktri is an untagged SEQUENCE ([1] is kari, etc.)
+        if ri.tag != 0x30 {
+            continue;
+        }
+        match decrypt_ktri(private_key, ri.content) {
+            Ok(k) => {
+                session_key = Some(k);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let session_key = session_key
+        .ok_or_else(|| format!("CMS: cannot decrypt for this key: {}", last_err))?;
+
+    let parts = der::ber_children(enc_content_info.content)?;
+    if parts.len() < 3 {
+        return Err("CMS: bad EncryptedContentInfo".into());
+    }
+    let ct_oid = der::tlv_oid(parts[0])?;
+    if ct_oid != OID_DATA {
+        return Err(format!("CMS: unsupported encrypted content type {}", ct_oid));
+    }
+    let alg = expect(parts[1], 0x30, "contentEncryptionAlgorithm")?;
+    let alg_parts = der::children(alg.content)?;
+    let cipher_oid = der::tlv_oid(*alg_parts.first().ok_or("CMS: empty cipher alg")?)?;
+    if cipher_oid != OID_GOST28147_89 {
+        return Err(format!("CMS: unsupported content cipher {}", cipher_oid));
+    }
+    let params = expect(
+        *alg_parts.get(1).ok_or("CMS: cipher parameters missing")?,
+        0x30,
+        "GOST_CIPHER_PARAMS",
+    )?;
+    let pp = der::ber_children(params.content)?;
+    if pp.len() < 2 {
+        return Err("CMS: bad GOST_CIPHER_PARAMS".into());
+    }
+    let iv_tlv = der::expect(pp[0], 0x04, "iv")?;
+    if iv_tlv.content.len() != 8 {
+        return Err("CMS: IV must be 8 bytes".into());
+    }
+    let mut iv = [0u8; 8];
+    iv.copy_from_slice(iv_tlv.content);
+    let param_oid = der::tlv_oid(pp[1])?;
+    let sbox = sbox_for_param_oid(&param_oid)
+        .ok_or_else(|| format!("CMS: unsupported cipher parameter set {}", param_oid))?;
+    let ct = parts[2];
+    let ciphertext = if ct.tag == 0x80 {
+        ct.content.to_vec()
+    } else if ct.tag == 0xa0 {
+        let mut buf = Vec::new();
+        for o in der::ber_children(ct.content)? {
+            buf.extend_from_slice(der::expect(o, 0x04, "OCTET STRING")?.content);
+        }
+        buf
+    } else {
+        return Err(format!("CMS: unexpected encryptedContent tag {:#04x}", ct.tag));
+    };
+
+    let mut cfb = Gost89Cfb::new(sbox, &session_key, iv);
+    Ok(cfb.process(&ciphertext, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,8 +772,8 @@ mod tests {
     }
 
     #[test]
-    fn attached_roundtrip_both_curves() {
-        for curve in [Curve::P256A, Curve::P512A] {
+    fn attached_roundtrip_all_curves() {
+        for curve in Curve::ALL {
             let (key, cert) = setup(curve);
             let data = b"document to sign";
             let cms = sign(&key, &cert, data, &SignOptions::default()).unwrap();
@@ -505,10 +782,12 @@ mod tests {
             assert_eq!(res[0].signer_serial, cert.serial_hex());
             assert!(res[0].has_signed_attrs);
             assert!(res[0].inside_content);
-            assert_eq!(res[0].digest_algorithm, match curve {
-                Curve::P256A => "Streebog-256",
-                Curve::P512A => "Streebog-512",
-            });
+            assert_eq!(
+                res[0].digest_algorithm,
+                if curve.is_256() { "Streebog-256" } else { "Streebog-512" },
+                "digest for {:?}",
+                curve
+            );
         }
     }
 
@@ -562,6 +841,47 @@ mod tests {
         let last = cms2.len() - 1;
         cms2[last] ^= 1; // corrupt signature
         assert!(verify(&cms2, None, &[]).is_err());
+    }
+
+    #[test]
+    fn enveloped_data_roundtrip_all_curves() {
+        for curve in Curve::ALL {
+            let (key, cert) = setup(curve);
+            for len in [0usize, 1, 7, 8, 31, 1023, 1024, 1025, 5000] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+                let cms = encrypt(&cert, &data).unwrap();
+                let pt = decrypt(&key, &cms).unwrap();
+                assert_eq!(pt, data, "curve {:?} len {}", curve, len);
+            }
+        }
+    }
+
+    #[test]
+    fn enveloped_data_wrong_key_and_tamper_fail() {
+        let (_key, cert) = setup(Curve::P256A);
+        let other = PrivateKey::generate(Curve::P256A).unwrap();
+        let data = b"secret message that must stay secret";
+        let cms = encrypt(&cert, data).unwrap();
+        assert!(decrypt(&other, &cms).is_err(), "wrong key must fail");
+        // Corrupt the wrapped content key inside GOST_KEY_TRANSPORT: the
+        // key unwrap MAC must catch it.
+        let pos = cms
+            .windows(2)
+            .position(|w| w == [0x04, 0x20])
+            .expect("encrypted_key OCTET STRING");
+        let mut tampered = cms.clone();
+        tampered[pos + 2 + 31] ^= 1;
+        assert!(
+            decrypt(&_key, &tampered).is_err(),
+            "tampered wrapped key must fail the MAC"
+        );
+        // EnvelopedData does not authenticate the content itself (as in CMS):
+        // changing the ciphertext changes the decrypted plaintext.
+        let mut ct_tampered = cms.clone();
+        let last = ct_tampered.len() - 1;
+        ct_tampered[last] ^= 1;
+        let pt = decrypt(&_key, &ct_tampered).unwrap();
+        assert_ne!(pt, data);
     }
 
     #[test]

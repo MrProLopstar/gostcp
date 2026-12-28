@@ -65,6 +65,54 @@ pub fn children(content: &[u8]) -> Result<Vec<Tlv<'_>>, String> {
     Ok(out)
 }
 
+/// Parse a BER TLV: definite lengths as in DER, plus indefinite length
+/// (`0x80` + contents + EOC `00 00`) for constructed tags. CryptoPro encodes
+/// GOST_KEY_TRANSPORT structures with indefinite lengths.
+pub fn parse_ber_tlv(input: &[u8]) -> Result<(Tlv<'_>, &[u8]), String> {
+    if input.len() < 2 {
+        return Err("BER: truncated header".into());
+    }
+    if input[1] != 0x80 {
+        return parse_tlv(input);
+    }
+    let tag = input[0];
+    if tag & 0x20 == 0 {
+        return Err("BER: indefinite length on primitive tag".into());
+    }
+    let mut pos = 2usize;
+    loop {
+        if input.len() < pos + 2 {
+            return Err("BER: missing end-of-contents".into());
+        }
+        if input[pos] == 0 && input[pos + 1] == 0 {
+            let content = &input[2..pos];
+            let full = &input[..pos + 2];
+            return Ok((
+                Tlv {
+                    tag,
+                    content,
+                    full,
+                },
+                &input[pos + 2..],
+            ));
+        }
+        let (_, rest) = parse_ber_tlv(&input[pos..])?;
+        let consumed = input[pos..].len() - rest.len();
+        pos += consumed;
+    }
+}
+
+pub fn ber_children(content: &[u8]) -> Result<Vec<Tlv<'_>>, String> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        let (t, r) = parse_ber_tlv(rest)?;
+        out.push(t);
+        rest = r;
+    }
+    Ok(out)
+}
+
 pub fn expect<'a>(tlv: Tlv<'a>, tag: u8, what: &str) -> Result<Tlv<'a>, String> {
     if tlv.tag != tag {
         return Err(format!(

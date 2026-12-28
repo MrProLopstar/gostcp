@@ -36,6 +36,10 @@ enum Commands {
         /// Use the 512-bit curve (default: 256-bit)
         #[arg(long = "512")]
         alg512: bool,
+        /// Curve: 256a (CryptoPro-A, default), 256ed (TC26 paramSetA),
+        /// 512a, 512b, 512c
+        #[arg(long)]
+        curve: Option<String>,
         #[arg(short, long, default_value = "key.pem")]
         out: PathBuf,
         /// Overwrite existing file
@@ -167,6 +171,31 @@ enum CmsCmd {
         #[arg(short, long)]
         force: bool,
     },
+    /// Encrypt a file for a recipient certificate (CMS EnvelopedData)
+    Encrypt {
+        file: PathBuf,
+        /// Recipient certificate (PEM or DER)
+        #[arg(long)]
+        recipient: PathBuf,
+        #[arg(short, long, default_value = "encrypted.p7m")]
+        out: PathBuf,
+        /// Write PEM ("CMS") instead of DER
+        #[arg(long)]
+        pem: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Decrypt a CMS EnvelopedData file
+    Decrypt {
+        file: PathBuf,
+        /// Private key of the recipient (PKCS#8 PEM)
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(short, long, default_value = "decrypted.bin")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Verify a CMS SignedData signature
     Verify {
         /// Signature file (DER or PEM)
@@ -239,10 +268,11 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Keygen {
             alg512,
+            curve,
             out,
             force,
         } => {
-            let curve = if alg512 { Curve::P512A } else { Curve::P256A };
+            let curve = resolve_curve(curve.as_deref(), alg512)?;
             let key = PrivateKey::generate(curve)?;
             let pem_text = pkcs8::key_to_pem(&key);
             write(&out, pem_text.as_bytes(), force)?;
@@ -392,7 +422,8 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
             println!("Not before     : {}", cert.not_before_str);
             println!("Not after      : {}", cert.not_after_str);
             println!(
-                "Public key     : GOST R 34.10-2012 ({}), curve {}",
+                "Public key     : GOST R 34.10-2012 ({} bit), curve {} ({})",
+                cert.public_key.curve.size() * 8,
                 curve_name(cert.public_key.curve),
                 cert.public_key.curve.tc26_param_oid()
             );
@@ -449,18 +480,32 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
     }
 }
 
+fn resolve_curve(curve: Option<&str>, alg512: bool) -> Result<Curve, String> {
+    match curve {
+        Some(name) => Curve::from_name(name)
+            .ok_or_else(|| format!("unknown curve '{}' (use 256a, 256ed, 512a, 512b, 512c)", name)),
+        None if alg512 => Ok(Curve::P512A),
+        None => Ok(Curve::P256A),
+    }
+}
+
 fn curve_name(c: Curve) -> &'static str {
     match c {
-        Curve::P256A => "256-bit",
-        Curve::P512A => "512-bit",
+        Curve::P256A => "256-bit, CryptoPro-A",
+        Curve::P256Ed => "256-bit, TC26 paramSetA",
+        Curve::P512A => "512-bit, paramSetA",
+        Curve::P512B => "512-bit, paramSetB",
+        Curve::P512C => "512-bit, paramSetC",
     }
 }
 
 fn sig_alg_name(oid: &str) -> &'static str {
-    match Curve::from_sig_oid(oid) {
-        Some(Curve::P256A) => "GOST R 34.10-2012 256 + Streebog-256",
-        Some(Curve::P512A) => "GOST R 34.10-2012 512 + Streebog-512",
-        None => "unknown",
+    match oid {
+        "1.2.643.7.1.1.3.2" => "GOST R 34.10-2012 256 + Streebog-256",
+        "1.2.643.7.1.1.3.3" => "GOST R 34.10-2012 512 + Streebog-512",
+        "1.2.643.7.1.1.1.1" => "GOST R 34.10-2012 256 (TC26 CMS key algorithm)",
+        "1.2.643.7.1.1.1.2" => "GOST R 34.10-2012 512 (TC26 CMS key algorithm)",
+        _ => "unknown",
     }
 }
 
@@ -508,6 +553,37 @@ fn run_cms(cmd: CmsCmd) -> Result<(), String> {
                 if detached { ", detached" } else { ", attached" }
             );
             println!("Output: {}", out.display());
+            Ok(())
+        }
+        CmsCmd::Encrypt {
+            file,
+            recipient,
+            out,
+            pem,
+            force,
+        } => {
+            let cert = load_cert(&recipient)?;
+            let data = read(&file)?;
+            let cms = cms::encrypt(&cert, &data)?;
+            if pem {
+                write(&out, pem::encode("CMS", &cms).as_bytes(), force)?;
+            } else {
+                write(&out, &cms, force)?;
+            }
+            println!("Encrypted: {}", file.display());
+            println!("Recipient: {}", cert.subject.to_string_ldap());
+            println!(
+                "Algorithm: CMS EnvelopedData, GOST 28147-89 CFB (param Z), CryptoPro key transport"
+            );
+            println!("Output   : {}", out.display());
+            Ok(())
+        }
+        CmsCmd::Decrypt { file, key, out, force } => {
+            let key = load_key(&key)?;
+            let cms_data = pem::der_or_pem(&read(&file)?)?;
+            let plaintext = cms::decrypt(&key, &cms_data)?;
+            write(&out, &plaintext, force)?;
+            println!("Decrypted {} bytes -> {}", plaintext.len(), out.display());
             Ok(())
         }
         CmsCmd::Verify {

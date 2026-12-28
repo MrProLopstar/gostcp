@@ -11,9 +11,13 @@ use num_bigint::{BigInt, BigUint};
 use num_traits::{One, Zero};
 
 pub const OID_PARAM_256_A: &str = "1.2.643.7.1.2.1.1.1";
-/// The same 256-bit curve in legacy Weierstrass form (CryptoPro-A param set).
+/// CryptoPro-A parameter set: the legacy Weierstrass form of a 256-bit curve
+/// that CryptoPro CSP uses for 256-bit 2012 keys in X.509/PKCS#8.
 pub const OID_PARAM_256_CRYPTOPRO_A: &str = "1.2.643.2.2.35.1";
+pub const OID_PARAM_256_CRYPTOPRO_XCH_A: &str = "1.2.643.2.2.36.0";
 pub const OID_PARAM_512_A: &str = "1.2.643.7.1.2.1.2.1";
+pub const OID_PARAM_512_B: &str = "1.2.643.7.1.2.1.2.2";
+pub const OID_PARAM_512_C: &str = "1.2.643.7.1.2.1.2.3";
 
 pub const OID_KEY_256: &str = "1.2.643.7.1.1.1.1";
 pub const OID_KEY_512: &str = "1.2.643.7.1.1.1.2";
@@ -22,44 +26,92 @@ pub const OID_SIG_512: &str = "1.2.643.7.1.1.3.3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Curve {
-    /// id-tc26-gost-3410-2012-256-paramSetA, legacy Weierstrass form
-    /// (same curve as CryptoPro-A).
+    /// CryptoPro-A (RFC 4357) 256-bit Weierstrass curve. CryptoPro CSP uses
+    /// this curve (with the CryptoPro-A parameter OID) for 256-bit
+    /// GOST R 34.10-2012 keys in X.509/PKCS#8/CMS.
     P256A,
+    /// id-tc26-gost-3410-2012-256-paramSetA: a twisted Edwards curve, here
+    /// represented by its birationally equivalent short Weierstrass form
+    /// (a != p-3, b != 0xA6). Used by TC26 CMS (R 1323565.1.023) and gost-engine.
+    P256Ed,
     /// id-tc26-gost-3410-2012-512-paramSetA.
     P512A,
+    /// id-tc26-gost-3410-2012-512-paramSetB.
+    P512B,
+    /// id-tc26-gost-3410-2012-512-paramSetC (twisted Edwards, Weierstrass form).
+    P512C,
 }
 
 impl Curve {
+    pub const ALL: [Curve; 5] = [
+        Curve::P256A,
+        Curve::P256Ed,
+        Curve::P512A,
+        Curve::P512B,
+        Curve::P512C,
+    ];
+
     pub fn size(self) -> usize {
         match self {
-            Curve::P256A => 32,
-            Curve::P512A => 64,
+            Curve::P256A | Curve::P256Ed => 32,
+            Curve::P512A | Curve::P512B | Curve::P512C => 64,
         }
     }
 
-    /// OID written into SPKI / PKCS#8. For the 256-bit curve we use the
-    /// legacy CryptoPro-A parameter set OID, which CryptoPro CSP accepts in
-    /// X.509/PKCS#8 for 256-bit 2012 keys (it is the Weierstrass form of the
-    /// same curve); `id-tc26-...-paramSetA` is also accepted when parsing.
+    pub fn is_256(self) -> bool {
+        self.size() == 32
+    }
+
+    /// CLI name: `256a`, `256ed`, `512a`, `512b`, `512c`.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Curve::P256A => "256a",
+            Curve::P256Ed => "256ed",
+            Curve::P512A => "512a",
+            Curve::P512B => "512b",
+            Curve::P512C => "512c",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "256a" | "256" | "cryptopro-a" => Some(Curve::P256A),
+            "256ed" | "256a-ed" | "tc26-256a" => Some(Curve::P256Ed),
+            "512a" | "512" => Some(Curve::P512A),
+            "512b" => Some(Curve::P512B),
+            "512c" => Some(Curve::P512C),
+            _ => None,
+        }
+    }
+
+    /// OID written into SPKI / PKCS#8.
     pub fn param_oid(self) -> &'static str {
         match self {
             Curve::P256A => OID_PARAM_256_CRYPTOPRO_A,
+            Curve::P256Ed => OID_PARAM_256_A,
             Curve::P512A => OID_PARAM_512_A,
+            Curve::P512B => OID_PARAM_512_B,
+            Curve::P512C => OID_PARAM_512_C,
         }
     }
 
     /// Canonical TC26 parameter set OID (for display).
     pub fn tc26_param_oid(self) -> &'static str {
         match self {
-            Curve::P256A => OID_PARAM_256_A,
+            Curve::P256A | Curve::P256Ed => OID_PARAM_256_A,
             Curve::P512A => OID_PARAM_512_A,
+            Curve::P512B => OID_PARAM_512_B,
+            Curve::P512C => OID_PARAM_512_C,
         }
     }
 
     pub fn from_param_oid(oid: &str) -> Option<Self> {
         match oid {
-            OID_PARAM_256_A | OID_PARAM_256_CRYPTOPRO_A => Some(Curve::P256A),
+            OID_PARAM_256_CRYPTOPRO_A | OID_PARAM_256_CRYPTOPRO_XCH_A => Some(Curve::P256A),
+            OID_PARAM_256_A => Some(Curve::P256Ed),
             OID_PARAM_512_A => Some(Curve::P512A),
+            OID_PARAM_512_B => Some(Curve::P512B),
+            OID_PARAM_512_C => Some(Curve::P512C),
             _ => None,
         }
     }
@@ -67,17 +119,45 @@ impl Curve {
     /// OID of the public key algorithm (SubjectPublicKeyInfo.algorithm).
     pub fn key_oid(self) -> &'static str {
         match self {
-            Curve::P256A => OID_KEY_256,
-            Curve::P512A => OID_KEY_512,
+            Curve::P256A | Curve::P256Ed => OID_KEY_256,
+            Curve::P512A | Curve::P512B | Curve::P512C => OID_KEY_512,
+        }
+    }
+
+    /// Resolve curve from key algorithm OID and optional parameter set OID.
+    pub fn from_key_and_params(key_oid: &str, param_oid: Option<&str>) -> Option<Curve> {
+        match key_oid {
+            OID_KEY_256 => match param_oid {
+                Some(p) => match Curve::from_param_oid(p) {
+                    Some(c) if c.is_256() => Some(c),
+                    _ => None,
+                },
+                None => Some(Curve::P256A),
+            },
+            OID_KEY_512 => match param_oid {
+                Some(p) => match Curve::from_param_oid(p) {
+                    Some(c) if !c.is_256() => Some(c),
+                    _ => None,
+                },
+                None => Some(Curve::P512A),
+            },
+            _ => None,
         }
     }
 
     /// OID of the signature-with-digest algorithm (certificate / CMS).
     pub fn sig_oid(self) -> &'static str {
-        match self {
-            Curve::P256A => OID_SIG_256,
-            Curve::P512A => OID_SIG_512,
+        if self.is_256() {
+            OID_SIG_256
+        } else {
+            OID_SIG_512
         }
+    }
+
+    /// Whether a CMS signatureAlgorithm OID is acceptable for this curve.
+    /// TC26 CMS (R 1323565.1.023) puts the public key algorithm OID there.
+    pub fn accepts_sig_oid(self, oid: &str) -> bool {
+        oid == self.sig_oid() || oid == self.key_oid()
     }
 
     pub fn from_sig_oid(oid: &str) -> Option<Self> {
@@ -88,18 +168,13 @@ impl Curve {
         }
     }
 
-    pub fn from_key_oid(oid: &str) -> Option<Self> {
-        match oid {
-            OID_KEY_256 => Some(Curve::P256A),
-            OID_KEY_512 => Some(Curve::P512A),
-            _ => None,
-        }
-    }
-
     pub fn params(self) -> Params {
         match self {
             Curve::P256A => Params::p256a(),
+            Curve::P256Ed => Params::p256ed(),
             Curve::P512A => Params::p512a(),
+            Curve::P512B => Params::p512b(),
+            Curve::P512C => Params::p512c(),
         }
     }
 }
@@ -152,6 +227,58 @@ impl Params {
             gx: BigUint::from(3u32),
             gy: h("7503CFE87A836AE3A61B8816E25450E6CE5E1C93ACF1ABC1778064FDCBEFA921\
                    DF1626BE4FD036E93D75E6A50E3A41E98028FE5FC235F5B889A589CB5215F2A4"),
+            size: 64,
+        }
+    }
+
+    /// RFC 7836 id-tc26-gost-3410-2012-256-paramSetA in Weierstrass form.
+    pub fn p256ed() -> Self {
+        Params {
+            curve: Curve::P256Ed,
+            p: h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD97"),
+            a: h("C2173F1513981673AF4892C23035A27CE25E2013BF95AA33B22C656F277E7335"),
+            b: h("295F9BAE7428ED9CCC20E7C359A9D41A22FCCD9108E17BF7BA9337A6F8AE9513"),
+            q: h("400000000000000000000000000000000FD8CDDFC87B6635C115AF556C360C67"),
+            gx: h("91E38443A5E82C0D880923425712B2BB658B9196932E02C78B2582FE742DAA28"),
+            gy: h("32879423AB1A0375895786C4BB46E9565FDE0B5344766740AF268ADB32322E5C"),
+            size: 32,
+        }
+    }
+
+    pub fn p512b() -> Self {
+        Params {
+            curve: Curve::P512B,
+            p: h("8000000000000000000000000000000000000000000000000000000000000000\
+                   000000000000000000000000000000000000000000000000000000000000006F"),
+            a: h("8000000000000000000000000000000000000000000000000000000000000000\
+                   000000000000000000000000000000000000000000000000000000000000006C"),
+            b: h("687D1B459DC841457E3E06CF6F5E2517B97C7D614AF138BCBF85DC806C4B289F\
+                   3E965D2DB1416D217F8B276FAD1AB69C50F78BEE1FA3106EFB8CCBC7C5140116"),
+            q: h("8000000000000000000000000000000000000000000000000000000000000001\
+                   49A1EC142565A545ACFDB77BD9D40CFA8B996712101BEA0EC6346C54374F25BD"),
+            gx: BigUint::from(2u32),
+            gy: h("1A8F7EDA389B094C2C071E3647A8940F3C123B697578C213BE6DD9E6C8EC7335\
+                   DCB228FD1EDF4A39152CBCAAF8C0398828041055F94CEEEC7E21340780FE41BD"),
+            size: 64,
+        }
+    }
+
+    /// RFC 7836 id-tc26-gost-3410-2012-512-paramSetC in Weierstrass form.
+    pub fn p512c() -> Self {
+        Params {
+            curve: Curve::P512C,
+            p: h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
+                   FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFDC7"),
+            a: h("DC9203E514A721875485A529D2C722FB187BC8980EB866644DE41C68E1430645\
+                   46E861C0E2C9EDD92ADE71F46FCF50FF2AD97F951FDA9F2A2EB6546F39689BD3"),
+            b: h("B4C4EE28CEBC6C2C8AC12952CF37F16AC7EFB6A9F69F4B57FFDA2E4F0DE5ADE0\
+                   38CBC2FFF719D2C18DE0284B8BFEF3B52B8CC7A5F5BF0A3C8D2319A5312557E1"),
+            q: h("3FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
+                   C98CDBA46506AB004C33A9FF5147502CC8EDA9E7A769A12694623CEF47F023ED"),
+            gx: h("E2E31EDFC23DE7BDEBE241CE593EF5DE2295B7A9CBAEF021D385F7074CEA043A\
+                   A27272A7AE602BF2A7B9033DB9ED3610C6FB85487EAE97AAC5BC7928C1950148"),
+            gy: h("F5CE40D95B5EB899ABBCCFF5911CB8577939804D6527378B8C108C3D2090FF9B\
+                   E18E2D33E3021ED2EF32D85822423B6304F726AA854BAE07D0396E9A9ADDC40F"),
             size: 64,
         }
     }
@@ -444,17 +571,21 @@ mod tests {
 
     #[test]
     fn generator_is_on_curve_and_has_right_order() {
-        for c in [Curve::P256A, Curve::P512A] {
+        for c in Curve::ALL {
             let prm = c.params();
             let g = prm.generator();
             assert!(g.is_on_curve(&prm), "generator on curve for {:?}", c);
-            assert!(point_mul(&prm.q, &g, &prm).infinity, "order*q = O for {:?}", c);
+            let qm1 = &prm.q - BigUint::one();
+            let last = point_mul(&qm1, &g, &prm);
+            assert!(!last.infinity, "(q-1)*G != O for {:?}", c);
+            let sum = point_mul_two(&BigUint::one(), &last, &BigUint::one(), &g, &prm);
+            assert!(sum.infinity, "q*G = O for {:?}", c);
         }
     }
 
     #[test]
     fn public_key_bytes_roundtrip() {
-        for c in [Curve::P256A, Curve::P512A] {
+        for c in Curve::ALL {
             let prm = c.params();
             let p = generator_mul(&BigUint::from(12345u32), &prm);
             let bytes = p.to_bytes_le(prm.size);

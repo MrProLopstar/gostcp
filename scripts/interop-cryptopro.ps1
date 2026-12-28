@@ -7,11 +7,16 @@
     Generates keys, certificates, a CSR and CMS signatures with gostcp, then asks
     CryptoPro CSP (csptest.exe) to verify them. Also compares Streebog hashes.
 
-    Only file-based, non-interactive csptest modes are used:
+    Only file-based, non-interactive csptest modes are used by default:
         -rc -cert / -issuer / -req
         -sfsign -verify
         -hash -alg GOST12_256 / GOST12_512
     No containers are created, no UI dialogs are opened, no user keys are touched.
+
+    With -TestCryptoProEncrypt the script additionally lets CryptoPro encrypt a
+    file to gostcp's test certificates (-sfenc -encrypt) and decrypts the result
+    with gostcp. For that, the public test certificates are temporarily imported
+    into Cert:\CurrentUser\My and removed again in a finally block.
 
 .PARAMETER CspTest
     Path to csptest.exe (default: CryptoPro CSP standard install path).
@@ -19,12 +24,20 @@
 .PARAMETER Configuration
     Cargo build profile: debug or release (default: release).
 
+.PARAMETER TestCryptoProEncrypt
+    Opt-in: run the CryptoPro-encrypts / gostcp-decrypts check (temporarily adds
+    public test certificates to the CurrentUser\My certificate store).
+
 .EXAMPLE
     pwsh -File scripts/interop-cryptopro.ps1
+
+.EXAMPLE
+    pwsh -File scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt
 #>
 param(
     [string]$CspTest = "C:\Program Files\Crypto Pro\CSP\csptest.exe",
-    [string]$Configuration = "release"
+    [string]$Configuration = "release",
+    [switch]$TestCryptoProEncrypt
 )
 
 $ErrorActionPreference = "Stop"
@@ -129,11 +142,25 @@ try {
     Run-Gost cms sign message.txt --key key256.pem --cert leaf.der -o sig-leaf.p7s --force
     Run-Gost cms sign message.txt --key key256.pem --cert cert256.der -o sig256-noattrs.p7s --no-attrs --force
 
+    # Alternative curves: TC26 256-bit paramSetA (Edwards form), 512-bit paramSetB/C
+    Run-Gost keygen --curve 256ed -o key256ed.pem --force
+    Run-Gost keygen --curve 512b -o key512b.pem --force
+    Run-Gost keygen --curve 512c -o key512c.pem --force
+    Run-Gost cert self-signed --key key256ed.pem --dn "CN=gostcp 256ed, O=gostcp, C=RU" --der -o cert256ed.der --force
+    Run-Gost cert self-signed --key key512b.pem --dn "CN=gostcp 512b, O=gostcp, C=RU" --der -o cert512b.der --force
+    Run-Gost cert self-signed --key key512c.pem --dn "CN=gostcp 512c, O=gostcp, C=RU" --der -o cert512c.der --force
+    Run-Gost cms sign message.txt --key key256ed.pem --cert cert256ed.der -o sig256ed.p7s --force
+    Run-Gost cms sign message.txt --key key512b.pem --cert cert512b.der -o sig512b.p7s --force
+    Run-Gost cms sign message.txt --key key512c.pem --cert cert512c.der -o sig512c.p7s --force
+
     Write-Host "`n--- CryptoPro verifies gostcp certificates and CSR ---"
     Verify-Cert "cert 256-bit self-signed (-rc)" "cert256.der"
     Verify-Cert "cert 512-bit self-signed (-rc)" "cert512.der"
     Verify-Cert "cert CA 256-bit self-signed (-rc)" "ca.der"
     Verify-Cert "leaf certificate issued by CA (-rc -issuer)" "leaf.der" "ca.der"
+    Verify-Cert "cert 256-bit TC26 paramSetA (Edwards form)" "cert256ed.der"
+    Verify-Cert "cert 512-bit paramSetB" "cert512b.der"
+    Verify-Cert "cert 512-bit paramSetC" "cert512c.der"
     $out = Run-Csp -rc -req req256.der
     Check "PKCS#10 request signature (-rc -req)" ($out -match "Signature was VERIFIED")
 
@@ -145,6 +172,9 @@ try {
     Verify-Cms "CMS detached, 512-bit, CAdES-BES" "sig512-detached.p7s" "message.txt" -Detached
     Verify-Cms "CMS attached, signer certificate issued by CA" "sig-leaf.p7s"
     Verify-Cms "CMS attached, 256-bit, plain PKCS#7 (no signedAttrs)" "sig256-noattrs.p7s"
+    Verify-Cms "CMS attached, 256-bit TC26 paramSetA (Edwards form)" "sig256ed.p7s"
+    Verify-Cms "CMS attached, 512-bit paramSetB" "sig512b.p7s"
+    Verify-Cms "CMS attached, 512-bit paramSetC" "sig512c.p7s"
 
     Write-Host "`n--- Streebog hashes match CryptoPro ---"
     $ours256 = (& $exe hash message.txt | Out-String).Trim()
@@ -169,6 +199,34 @@ try {
     Check "gostcp verify detached" ($LASTEXITCODE -eq 0)
     & $exe cert verify --cert leaf.der --issuer ca.der | Out-Null
     Check "gostcp cert verify leaf by CA" ($LASTEXITCODE -eq 0)
+
+    Write-Host "`n--- gostcp CMS EnvelopedData roundtrip ---"
+    Run-Gost cms encrypt message.txt --recipient cert256.der -o enc-256.p7m --force
+    & $exe cms decrypt enc-256.p7m --key key256.pem -o enc-256.dec --force | Out-Null
+    Check "gostcp encrypt -> gostcp decrypt (256-bit)" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash enc-256.dec).Hash))
+
+    if ($TestCryptoProEncrypt) {
+        Write-Host "`n--- CryptoPro encrypts to gostcp certificates; gostcp decrypts ---"
+        foreach ($case in @(
+            @{ Name = "256-bit (CryptoPro-A)"; Cert = "cert256.der"; Key = "key256.pem" },
+            @{ Name = "512-bit (paramSetA)"; Cert = "cert512.der"; Key = "key512.pem" }
+        )) {
+            $tag = if ($case.Key -eq "key256.pem") { "cp-enc-256a" } else { "cp-enc-512a" }
+            $imported = Import-Certificate -FilePath (Join-Path $work $case.Cert) -CertStoreLocation "Cert:\CurrentUser\My"
+            try {
+                $out = Run-Csp -sfenc -encrypt -in message.txt -out "$tag.p7m" -cert $imported.Thumbprint
+                Check ("CryptoPro encrypted for gostcp " + $case.Name + " (-sfenc)") ($out -match "File has been encrypted")
+            } finally {
+                Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $imported.Thumbprint) -ErrorAction SilentlyContinue
+            }
+            & $exe cms decrypt "$tag.p7m" --key $case.Key -o "$tag.dec" --force | Out-Null
+            Check ("gostcp decrypts CryptoPro EnvelopedData " + $case.Name) `
+                (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash "$tag.dec").Hash))
+        }
+    } else {
+        Write-Host "`n(skipped CryptoPro encrypt -> gostcp decrypt; enable with -TestCryptoProEncrypt)"
+    }
 }
 finally {
     Pop-Location

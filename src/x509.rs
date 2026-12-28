@@ -149,17 +149,35 @@ impl Name {
 // SubjectPublicKeyInfo
 // ---------------------------------------------------------------------------
 
-pub fn encode_spki(pubkey: &PublicKey) -> Vec<u8> {
+/// AlgorithmIdentifier for a GOST public key (also used as CMS
+/// keyEncryptionAlgorithm for CryptoPro key transport).
+pub fn key_algorithm_identifier(pubkey: &PublicKey) -> Vec<u8> {
     let curve = pubkey.curve;
-    let hash_oid = match curve {
-        Curve::P256A => "1.2.643.7.1.1.2.2",
-        Curve::P512A => "1.2.643.7.1.1.2.3",
+    let hash_oid = if curve.is_256() {
+        "1.2.643.7.1.1.2.2"
+    } else {
+        "1.2.643.7.1.1.2.3"
     };
     let params = seq(&[der::oid(curve.param_oid()), der::oid(hash_oid)]);
-    let alg = seq(&[der::oid(curve.key_oid()), params]);
+    seq(&[der::oid(curve.key_oid()), params])
+}
+
+pub fn encode_spki(pubkey: &PublicKey) -> Vec<u8> {
+    let alg = key_algorithm_identifier(pubkey);
     // CryptoPro/gost-engine wrap the raw little-endian point into an OCTET STRING
     // which is then placed into the subjectPublicKey BIT STRING.
     seq(&[alg, der::bit_string(&der::octet_string(&pubkey.to_bytes_le()))])
+}
+
+/// Decode a SubjectPublicKeyInfo whose outer SEQUENCE tag was replaced by an
+/// implicit context tag (used in GOST_KEY_AGREEMENT_INFO.ephem_key).
+pub fn decode_spki_implicit(content: &[u8]) -> Result<PublicKey, String> {
+    let tlv = Tlv {
+        tag: 0x30,
+        content,
+        full: content,
+    };
+    decode_spki(tlv)
 }
 
 fn decode_spki(tlv: Tlv<'_>) -> Result<PublicKey, String> {
@@ -171,24 +189,22 @@ fn decode_spki(tlv: Tlv<'_>) -> Result<PublicKey, String> {
     let alg = expect(parts[0], 0x30, "AlgorithmIdentifier")?;
     let alg_parts = der::children(alg.content)?;
     let key_oid = der::tlv_oid(*alg_parts.first().ok_or("SPKI: empty algorithm")?)?;
-    let curve = Curve::from_key_oid(&key_oid)
-        .ok_or_else(|| format!("unsupported public key algorithm {}", key_oid))?;
-    let mut curve_from_params = None;
+    let mut param_oid = None;
     if let Some(params) = alg_parts.get(1) {
         if params.tag == 0x30 {
             if let Some(first) = der::children(params.content)?.first() {
                 if first.tag == 0x06 {
-                    let poid = der::oid_to_string(first.content)?;
-                    curve_from_params = Curve::from_param_oid(&poid);
+                    param_oid = Some(der::oid_to_string(first.content)?);
                 }
             }
         }
     }
-    if let Some(c) = curve_from_params {
-        if c != curve {
-            return Err("SPKI: key algorithm and curve parameter mismatch".into());
-        }
-    }
+    let curve = Curve::from_key_and_params(&key_oid, param_oid.as_deref()).ok_or_else(|| {
+        format!(
+            "unsupported public key algorithm {} (params {:?})",
+            key_oid, param_oid
+        )
+    })?;
     let bits = expect(parts[1], 0x03, "subjectPublicKey")?;
     if bits.content.is_empty() || bits.content[0] != 0 {
         return Err("SPKI: bad BIT STRING".into());
@@ -432,15 +448,18 @@ impl Certificate {
         if self.issuer.raw != issuer.subject.raw {
             return Err("issuer name does not match issuer certificate subject".into());
         }
-        let curve = Curve::from_sig_oid(&self.signature_alg)
-            .ok_or_else(|| format!("unsupported signature algorithm {}", self.signature_alg))?;
-        let hash = match curve {
-            Curve::P256A => HashAlg::Streebog256,
-            Curve::P512A => HashAlg::Streebog512,
-        };
-        if issuer.public_key.curve != curve {
-            return Err("issuer key curve does not match signature algorithm".into());
+        let curve = issuer.public_key.curve;
+        if !curve.accepts_sig_oid(&self.signature_alg) {
+            return Err(format!(
+                "signature algorithm {} is not valid for issuer key curve {:?}",
+                self.signature_alg, curve
+            ));
         }
+        let hash = if curve.is_256() {
+            HashAlg::Streebog256
+        } else {
+            HashAlg::Streebog512
+        };
         let digest = hash.digest(&self.tbs);
         if issuer.public_key.verify_digest(&digest, &self.signature)? {
             Ok(())
@@ -584,9 +603,10 @@ pub fn build_certificate(spec: &CertSpec) -> Result<Vec<u8>, String> {
         der::ctx(3, true, &extensions_seq),
     ]);
 
-    let hash = match spec.issuer_key.curve {
-        Curve::P256A => HashAlg::Streebog256,
-        Curve::P512A => HashAlg::Streebog512,
+    let hash = if spec.issuer_key.curve.is_256() {
+        HashAlg::Streebog256
+    } else {
+        HashAlg::Streebog512
     };
     let digest = hash.digest(&tbs);
     let sig = spec.issuer_key.sign_digest(&digest)?;
@@ -639,9 +659,10 @@ pub fn create_csr(key: &PrivateKey, dn: &str) -> Result<Vec<u8>, String> {
         encode_spki(&pubkey),
         der::ctx(0, true, &[]), // attributes [0] IMPLICIT SET OF Attribute (empty)
     ]);
-    let hash = match key.curve {
-        Curve::P256A => HashAlg::Streebog256,
-        Curve::P512A => HashAlg::Streebog512,
+    let hash = if key.curve.is_256() {
+        HashAlg::Streebog256
+    } else {
+        HashAlg::Streebog512
     };
     let sig = key.sign_digest(&hash.digest(&cri))?;
     let sig_alg = seq(&[der::oid(key.curve.sig_oid())]);

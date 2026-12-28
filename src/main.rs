@@ -1,0 +1,623 @@
+use clap::{Parser, Subcommand};
+use gostcp::cms::{self, SignOptions};
+use gostcp::der;
+use gostcp::gost::curve::Curve;
+use gostcp::gost::hash::HashAlg;
+use gostcp::gost::{streebog256, streebog512, PrivateKey};
+use gostcp::pem;
+use gostcp::pkcs8;
+use gostcp::x509::{self, Certificate, Name};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "gostcp",
+    version,
+    about = "Open-source GOST cryptography toolkit (CryptoPro-compatible)",
+    long_about = None
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Compute GOST R 34.11-2012 (Streebog) hash of a file
+    Hash {
+        /// Use Streebog-512 instead of Streebog-256
+        #[arg(long = "512")]
+        alg512: bool,
+        file: PathBuf,
+    },
+    /// Generate a GOST R 34.10-2012 key pair (PKCS#8 PEM)
+    Keygen {
+        /// Use the 512-bit curve (default: 256-bit)
+        #[arg(long = "512")]
+        alg512: bool,
+        #[arg(short, long, default_value = "key.pem")]
+        out: PathBuf,
+        /// Overwrite existing file
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Print the public key of a PKCS#8 private key
+    Pubkey { key: PathBuf },
+    /// Work with X.509 certificates
+    #[command(subcommand)]
+    Cert(CertCmd),
+    /// Create and verify CMS (CAdES) signatures
+    #[command(subcommand)]
+    Cms(CmsCmd),
+}
+
+#[derive(Subcommand)]
+enum CertCmd {
+    /// Create a self-signed certificate
+    SelfSigned {
+        #[arg(long)]
+        key: PathBuf,
+        /// Distinguished name, e.g. "CN=Ivan Petrov, O=Example LLC, C=RU"
+        #[arg(long)]
+        dn: String,
+        #[arg(long, default_value_t = 365)]
+        days: u64,
+        /// Mark certificate as CA (basicConstraints CA:TRUE)
+        #[arg(long)]
+        ca: bool,
+        #[arg(short, long, default_value = "cert.pem")]
+        out: PathBuf,
+        /// Write raw DER instead of PEM
+        #[arg(long)]
+        der: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Issue a certificate signed by a CA
+    Issue {
+        /// CA certificate
+        #[arg(long)]
+        ca_cert: PathBuf,
+        /// CA private key
+        #[arg(long)]
+        ca_key: PathBuf,
+        /// Private key of the subject (its public key goes into the certificate)
+        #[arg(long)]
+        subject_key: PathBuf,
+        /// Subject distinguished name
+        #[arg(long)]
+        dn: String,
+        #[arg(long, default_value_t = 365)]
+        days: u64,
+        /// Mark the issued certificate as a CA
+        #[arg(long)]
+        ca: bool,
+        #[arg(short, long, default_value = "cert.pem")]
+        out: PathBuf,
+        #[arg(long)]
+        der: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Create a PKCS#10 certificate request (CSR)
+    Csr {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        dn: String,
+        #[arg(short, long, default_value = "request.pem")]
+        out: PathBuf,
+        /// Write raw DER instead of PEM
+        #[arg(long)]
+        der: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Print certificate fields
+    Info { cert: PathBuf },
+    /// Verify a certificate signature (and validity period)
+    Verify {
+        #[arg(long)]
+        cert: PathBuf,
+        /// Issuer certificate (omit for self-signed)
+        #[arg(long)]
+        issuer: Option<PathBuf>,
+        /// Only check the signature, do not fail on expired certificates
+        #[arg(long)]
+        ignore_expiry: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CmsCmd {
+    /// Sign a file, producing a CMS SignedData (CAdES-BES)
+    Sign {
+        file: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        cert: PathBuf,
+        #[arg(short, long, default_value = "signature.p7s")]
+        out: PathBuf,
+        /// Detached signature (content is not embedded)
+        #[arg(long)]
+        detached: bool,
+        /// Do not embed the signer certificate
+        #[arg(long)]
+        no_certs: bool,
+        /// Do not add signedAttrs (plain PKCS#7, not CAdES)
+        #[arg(long)]
+        no_attrs: bool,
+        /// Omit the signing-time attribute
+        #[arg(long)]
+        no_signing_time: bool,
+        /// Omit the signingCertificateV2 attribute
+        #[arg(long)]
+        no_signing_cert: bool,
+        /// Include issuerSerial in ESSCertIDv2 (strict CAdES)
+        #[arg(long)]
+        cades_strict: bool,
+        /// Write PEM ("PKCS7") instead of DER
+        #[arg(long)]
+        pem: bool,
+        /// Explicit signing time, unix seconds (default: now)
+        #[arg(long, allow_hyphen_values = true)]
+        signing_time: Option<i64>,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Verify a CMS SignedData signature
+    Verify {
+        /// Signature file (DER or PEM)
+        signature: PathBuf,
+        /// Content file for detached signatures
+        #[arg(long)]
+        detached: Option<PathBuf>,
+        /// Trusted CA certificate(s) to check the signer certificate chain
+        #[arg(long = "ca")]
+        ca: Vec<PathBuf>,
+        /// Additional certificate(s) to look up the signer certificate
+        #[arg(long = "cert")]
+        cert: Vec<PathBuf>,
+        /// Do not fail if the certificate is outside its validity period
+        #[arg(long)]
+        ignore_expiry: bool,
+        /// Print only "OK" (for scripts)
+        #[arg(short, long)]
+        quiet: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))
+}
+
+fn write(path: &Path, data: &[u8], force: bool) -> Result<(), String> {
+    if path.exists() && !force {
+        return Err(format!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        ));
+    }
+    std::fs::write(path, data).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+fn load_key(path: &Path) -> Result<PrivateKey, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    pkcs8::key_from_pem(&text).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+fn load_cert(path: &Path) -> Result<Certificate, String> {
+    let data = read(path)?;
+    x509::load_cert(&data).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Commands::Hash { alg512, file } => {
+            let data = read(&file)?;
+            let hash = if alg512 {
+                hex::encode(streebog512(&data))
+            } else {
+                hex::encode(streebog256(&data))
+            };
+            println!("{}", hash);
+            Ok(())
+        }
+        Commands::Keygen {
+            alg512,
+            out,
+            force,
+        } => {
+            let curve = if alg512 { Curve::P512A } else { Curve::P256A };
+            let key = PrivateKey::generate(curve)?;
+            let pem_text = pkcs8::key_to_pem(&key);
+            write(&out, pem_text.as_bytes(), force)?;
+            let pk = key.public_key();
+            println!(
+                "Generated GOST R 34.10-2012 key ({}-bit, curve {})",
+                curve.size() * 8,
+                curve.tc26_param_oid()
+            );
+            println!("Private key: {}", out.display());
+            println!("Public key : {}", hex::encode(pk.to_bytes_le()));
+            Ok(())
+        }
+        Commands::Pubkey { key } => {
+            let key = load_key(&key)?;
+            let pk = key.public_key();
+            println!("curve: {}", pk.curve.tc26_param_oid());
+            println!("pubkey(hex): {}", hex::encode(pk.to_bytes_le()));
+            print_pubkey_xy(&pk);
+            Ok(())
+        }
+        Commands::Cert(cmd) => run_cert(cmd),
+        Commands::Cms(cmd) => run_cms(cmd),
+    }
+}
+
+fn print_pubkey_xy(pk: &gostcp::gost::PublicKey) {
+    println!("  X = {}", pk.point.x.to_str_radix(16));
+    println!("  Y = {}", pk.point.y.to_str_radix(16));
+}
+
+fn run_cert(cmd: CertCmd) -> Result<(), String> {
+    match cmd {
+        CertCmd::SelfSigned {
+            key,
+            dn,
+            days,
+            ca,
+            out,
+            der,
+            force,
+        } => {
+            let key = load_key(&key)?;
+            let cert = x509::create_self_signed(&key, &dn, days, ca)?;
+            if der {
+                write(&out, &cert, force)?;
+            } else {
+                write(&out, pem::encode("CERTIFICATE", &cert).as_bytes(), force)?;
+            }
+            let parsed = Certificate::from_der(&cert)?;
+            println!("Created self-signed certificate: {}", out.display());
+            println!("Subject : {}", parsed.subject.to_string_ldap());
+            println!("Serial  : {}", parsed.serial_hex());
+            println!(
+                "Valid   : {} .. {}",
+                parsed.not_before_str, parsed.not_after_str
+            );
+            Ok(())
+        }
+        CertCmd::Issue {
+            ca_cert,
+            ca_key,
+            subject_key,
+            dn,
+            days,
+            ca,
+            out,
+            der,
+            force,
+        } => {
+            let ca_cert_obj = load_cert(&ca_cert)?;
+            let ca_key_obj = load_key(&ca_key)?;
+            if !ca_cert_obj.is_ca {
+                return Err("issuer certificate is not a CA (basicConstraints CA:FALSE)".into());
+            }
+            if ca_cert_obj.public_key != ca_key_obj.public_key() {
+                return Err("CA certificate does not match CA private key".into());
+            }
+            let subject_key_obj = load_key(&subject_key)?;
+            let subject_pub = subject_key_obj.public_key();
+            let subject_name = Name::from_string(&dn)?;
+            let mut serial = [0u8; 16];
+            getrandom::fill(&mut serial).map_err(|e| e.to_string())?;
+            serial[0] &= 0x7f;
+            if serial.iter().all(|&b| b == 0) {
+                serial[15] = 1;
+            }
+            let now = der::now_unix();
+            let spec = x509::CertSpec {
+                subject: &subject_name,
+                subject_key: &subject_pub,
+                issuer: &ca_cert_obj.subject,
+                issuer_key: &ca_key_obj,
+                issuer_ski: ca_cert_obj.ski.as_deref(),
+                serial: serial.to_vec(),
+                not_before: now - 600,
+                not_after: now + days as i64 * 86400,
+                is_ca: ca,
+                key_usage: if ca {
+                    x509::KU_KEY_CERT_SIGN | x509::KU_CRL_SIGN
+                } else {
+                    x509::KU_DIGITAL_SIGNATURE | x509::KU_KEY_ENCIPHERMENT | x509::KU_KEY_AGREEMENT
+                },
+            };
+            let cert_der = x509::build_certificate(&spec)?;
+            if der {
+                write(&out, &cert_der, force)?;
+            } else {
+                write(&out, pem::encode("CERTIFICATE", &cert_der).as_bytes(), force)?;
+            }
+            let parsed = Certificate::from_der(&cert_der)?;
+            println!("Issued certificate: {}", out.display());
+            println!("Subject : {}", parsed.subject.to_string_ldap());
+            println!("Issuer  : {}", parsed.issuer.to_string_ldap());
+            println!("Serial  : {}", parsed.serial_hex());
+            println!(
+                "Valid   : {} .. {}",
+                parsed.not_before_str, parsed.not_after_str
+            );
+            Ok(())
+        }
+        CertCmd::Csr {
+            key,
+            dn,
+            out,
+            der,
+            force,
+        } => {
+            let key = load_key(&key)?;
+            let csr = x509::create_csr(&key, &dn)?;
+            if der {
+                write(&out, &csr, force)?;
+            } else {
+                write(&out, pem::encode("CERTIFICATE REQUEST", &csr).as_bytes(), force)?;
+            }
+            println!("Created certificate request: {}", out.display());
+            println!("Subject : {}", Name::from_string(&dn)?.to_string_ldap());
+            println!("Key     : GOST R 34.10-2012 ({}), curve {}", curve_name(key.curve), key.curve.tc26_param_oid());
+            Ok(())
+        }
+        CertCmd::Info { cert } => {
+            let cert = load_cert(&cert)?;
+            println!("Version        : v{}", cert.version);
+            println!("Subject        : {}", cert.subject.to_string_ldap());
+            println!("Issuer         : {}", cert.issuer.to_string_ldap());
+            println!("Serial         : {}", cert.serial_hex());
+            println!("Not before     : {}", cert.not_before_str);
+            println!("Not after      : {}", cert.not_after_str);
+            println!(
+                "Public key     : GOST R 34.10-2012 ({}), curve {}",
+                curve_name(cert.public_key.curve),
+                cert.public_key.curve.tc26_param_oid()
+            );
+            print_pubkey_xy(&cert.public_key);
+            println!(
+                "Signature alg  : {} ({})",
+                cert.signature_alg,
+                sig_alg_name(&cert.signature_alg)
+            );
+            if let Some(ski) = &cert.ski {
+                println!("SKI            : {}", hex::encode_upper(ski));
+            }
+            if let Some(aki) = &cert.aki {
+                println!("AKI            : {}", hex::encode_upper(aki));
+            }
+            println!("CA             : {}", cert.is_ca);
+            if let Some(ku) = cert.key_usage {
+                println!("Key usage      : {}", x509::key_usage_string(ku));
+            }
+            if !cert.extensions.is_empty() {
+                let oids: Vec<&str> = cert.extensions.iter().map(|e| e.oid.as_str()).collect();
+                println!("Extensions     : {}", oids.join(", "));
+            }
+            Ok(())
+        }
+        CertCmd::Verify { cert, issuer, ignore_expiry } => {
+            let cert = load_cert(&cert)?;
+            let issuer_cert = match &issuer {
+                Some(p) => load_cert(p)?,
+                None => cert.clone(),
+            };
+            println!("Certificate : {}", cert.subject.to_string_ldap());
+            println!("Issuer      : {}", cert.issuer.to_string_ldap());
+            cert.verify_issued_by(&issuer_cert)
+                .map_err(|e| format!("certificate signature verification failed: {}", e))?;
+            println!("Signature   : OK");
+            let now = der::now_unix();
+            if cert.is_valid_at(now) {
+                println!("Validity    : OK ({} .. {})", cert.not_before_str, cert.not_after_str);
+            } else if ignore_expiry {
+                println!(
+                    "Validity    : EXPIRED or not yet valid ({} .. {}), ignored",
+                    cert.not_before_str, cert.not_after_str
+                );
+            } else {
+                println!(
+                    "Validity    : certificate is expired or not yet valid ({} .. {})",
+                    cert.not_before_str, cert.not_after_str
+                );
+                return Err("certificate is outside its validity period".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn curve_name(c: Curve) -> &'static str {
+    match c {
+        Curve::P256A => "256-bit",
+        Curve::P512A => "512-bit",
+    }
+}
+
+fn sig_alg_name(oid: &str) -> &'static str {
+    match Curve::from_sig_oid(oid) {
+        Some(Curve::P256A) => "GOST R 34.10-2012 256 + Streebog-256",
+        Some(Curve::P512A) => "GOST R 34.10-2012 512 + Streebog-512",
+        None => "unknown",
+    }
+}
+
+fn run_cms(cmd: CmsCmd) -> Result<(), String> {
+    match cmd {
+        CmsCmd::Sign {
+            file,
+            key,
+            cert,
+            out,
+            detached,
+            no_certs,
+            no_attrs,
+            no_signing_time,
+            no_signing_cert,
+            cades_strict,
+            pem,
+            signing_time,
+            force,
+        } => {
+            let key = load_key(&key)?;
+            let cert = load_cert(&cert)?;
+            let data = read(&file)?;
+            let opts = SignOptions {
+                detached,
+                include_cert: !no_certs,
+                no_attrs,
+                include_signing_time: !no_signing_time,
+                include_signing_cert_v2: !no_signing_cert,
+                cades_strict,
+                signing_time,
+            };
+            let cms = cms::sign(&key, &cert, &data, &opts)?;
+            if pem {
+                write(&out, pem::encode("CMS", &cms).as_bytes(), force)?;
+            } else {
+                write(&out, &cms, force)?;
+            }
+            println!("Signed: {}", file.display());
+            println!("Signer: {}", cert.subject.to_string_ldap());
+            println!(
+                "Format: CMS SignedData ({}, {}{})",
+                curve_name(key.curve),
+                if no_attrs { "no signedAttrs" } else { "CAdES-BES" },
+                if detached { ", detached" } else { ", attached" }
+            );
+            println!("Output: {}", out.display());
+            Ok(())
+        }
+        CmsCmd::Verify {
+            signature,
+            detached,
+            ca,
+            cert,
+            ignore_expiry,
+            quiet,
+        } => {
+            let cms_data = pem::der_or_pem(&read(&signature)?)?;
+            let detached_data = match &detached {
+                Some(p) => Some(read(p)?),
+                None => None,
+            };
+            let mut extra_certs = Vec::new();
+            for p in &cert {
+                extra_certs.push(load_cert(p)?);
+            }
+            let ca_certs: Vec<Certificate> = ca
+                .iter()
+                .map(|p| load_cert(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let results = cms::verify(&cms_data, detached_data.as_deref(), &extra_certs)?;
+
+            for r in &results {
+                let signer_cert = r.signer_cert.as_ref().unwrap();
+                let now = der::now_unix();
+                if let Some(ca_list) = if ca_certs.is_empty() {
+                    None
+                } else {
+                    Some(&ca_certs)
+                } {
+                    verify_chain(signer_cert, ca_list)?;
+                }
+                if !ignore_expiry && !signer_cert.is_valid_at(now) {
+                    return Err(format!(
+                        "signer certificate is outside its validity period ({} .. {})",
+                        signer_cert.not_before_str, signer_cert.not_after_str
+                    ));
+                }
+                if quiet {
+                    println!("OK");
+                } else {
+                    println!("Signature : OK");
+                    println!("Signer    : {}", r.signer_subject);
+                    println!("Serial    : {}", r.signer_serial);
+                    println!("Digest    : {}", r.digest_algorithm);
+                    if let Some(t) = &r.signing_time {
+                        println!("Signed at : {}", t);
+                    }
+                    println!(
+                        "Content   : {}",
+                        if r.inside_content {
+                            "embedded in CMS"
+                        } else {
+                            "detached (external file)"
+                        }
+                    );
+                    if r.has_signed_attrs {
+                        println!("SignedAttrs: present (CAdES-BES)");
+                    } else {
+                        println!("SignedAttrs: absent (plain PKCS#7)");
+                    }
+                    if !ca_certs.is_empty() {
+                        println!("Chain     : OK (trusted CA)");
+                    } else {
+                        println!("Chain     : not checked (no --ca given)");
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Check that `cert` chains to one of `trusted` CAs (one intermediate allowed, or direct).
+fn verify_chain(cert: &Certificate, trusted: &[Certificate]) -> Result<(), String> {
+    let current = cert.clone();
+    for _depth in 0..8 {
+        // Is current directly issued by a trusted CA?
+        for ca in trusted {
+            if current.issuer.raw == ca.subject.raw
+                && current.verify_issued_by(ca).is_ok()
+            {
+                return Ok(());
+            }
+        }
+        // Is current itself a trusted self-signed CA?
+        if trusted.iter().any(|ca| ca.raw == current.raw) {
+            current
+                .verify_issued_by(&current)
+                .map_err(|_| "trusted certificate has an invalid self-signature".to_string())?;
+            return Ok(());
+        }
+        // Otherwise, if current is self-signed, the chain ends untrusted.
+        if current.issuer.raw == current.subject.raw {
+            return Err(format!(
+                "signer certificate is not trusted: root '{}' is not in --ca",
+                current.subject.to_string_ldap()
+            ));
+        }
+        // We have no intermediate store to walk; fail clearly.
+        return Err(format!(
+            "signer certificate is not issued by any --ca certificate (issuer: '{}')",
+            current.issuer.to_string_ldap()
+        ));
+    }
+    Err("certificate chain is too long".into())
+}
+
+#[allow(dead_code)]
+fn _unused(_: Name, _: HashAlg) {}

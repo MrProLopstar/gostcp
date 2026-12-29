@@ -15,5 +15,6 @@ pub mod pbes2;
 pub mod pem;
 pub mod pkcs12;
 pub mod pkcs8;
+pub mod tls;
 pub mod tsp;
 pub mod x509;

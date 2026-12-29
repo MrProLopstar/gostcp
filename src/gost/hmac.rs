@@ -139,6 +139,25 @@ pub fn kdf_gost_256(k_in: &[u8], label: &[u8], seed: &[u8]) -> [u8; 32] {
     r
 }
 
+/// RFC 7836 section 4.2.1.1: PRF_TLS_GOSTR3411_2012_256.
+/// P_GOSTR3411_2012_256(secret, label | seed) using HMAC-Streebog-256.
+pub fn prf_tls_gost_256(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut seed_full = Vec::with_capacity(label.len() + seed.len());
+    seed_full.extend_from_slice(label);
+    seed_full.extend_from_slice(seed);
+    let mut out = Vec::with_capacity(out_len + 32);
+    let mut a = hmac_streebog256(secret, &seed_full).to_vec();
+    while out.len() < out_len {
+        let mut msg = Vec::with_capacity(a.len() + seed_full.len());
+        msg.extend_from_slice(&a);
+        msg.extend_from_slice(&seed_full);
+        out.extend_from_slice(&hmac_streebog256(secret, &msg));
+        a = hmac_streebog256(secret, &a).to_vec();
+    }
+    out.truncate(out_len);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

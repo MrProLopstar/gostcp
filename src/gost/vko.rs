@@ -1,7 +1,7 @@
 //! VKO GOST R 34.10-2012 key agreement (RFC 7836, section 5.3 / CryptoPro).
 
 use super::curve::point_mul;
-use super::hash::streebog256;
+use super::hash::{streebog256, streebog512};
 use super::sign::{int_to_le_padded, PrivateKey, PublicKey};
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -53,6 +53,12 @@ pub fn vko_raw(priv_key: &PrivateKey, peer: &PublicKey, ukm: &[u8]) -> Result<Ve
 pub fn vko_key(priv_key: &PrivateKey, peer: &PublicKey, ukm: &[u8]) -> Result<[u8; 32], String> {
     let raw = vko_raw(priv_key, peer, ukm)?;
     Ok(streebog256(&raw))
+}
+
+/// VKO_GOSTR3410_2012_512: Streebog-512 of the raw shared point (64 bytes).
+pub fn vko_key_512(priv_key: &PrivateKey, peer: &PublicKey, ukm: &[u8]) -> Result<[u8; 64], String> {
+    let raw = vko_raw(priv_key, peer, ukm)?;
+    Ok(streebog512(&raw))
 }
 
 /// VKO key for the key's curve: Streebog-256 for 2012 keys, GOST R 34.11-94

@@ -11,6 +11,7 @@ use gostcp::gost::{streebog256, streebog512, PrivateKey};
 use gostcp::pem;
 use gostcp::pkcs12;
 use gostcp::pkcs8;
+use gostcp::tls;
 use gostcp::x509::{self, Certificate, Name};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -83,6 +84,9 @@ enum Commands {
     /// Work with RFC 3161 time-stamp requests and responses (TSP)
     #[command(subcommand)]
     Tsp(TspCmd),
+    /// TLS 1.2 with GOST cipher suites (RFC 9189): client and echo server
+    #[command(subcommand)]
+    Tls(TlsCmd),
 }
 
 #[derive(Subcommand)]
@@ -170,6 +174,64 @@ enum TspCmd {
         out: PathBuf,
         #[arg(short, long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlsCmd {
+    /// Connect to a TLS 1.2 GOST server, send data and read the response
+    Client {
+        /// Server address host:port
+        #[arg(long)]
+        connect: String,
+        /// Trusted CA certificate(s); repeatable
+        #[arg(long = "ca")]
+        ca: Vec<PathBuf>,
+        /// Do not verify the server certificate (testing only)
+        #[arg(long)]
+        insecure: bool,
+        /// Client certificate (sent if the server requests client authentication)
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Client private key
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Data file to send (default: stdin)
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Save received data to this file (default: stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Offer only TLS_GOSTR341112_256_WITH_MAGMA_CTR_OMAC (0xC101)
+        #[arg(long)]
+        magma: bool,
+        /// Offer only TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC (0xC100)
+        #[arg(long)]
+        kuznyechik: bool,
+        /// Print connection details to stderr
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Listen for one TLS 1.2 GOST connection and echo application data
+    Server {
+        /// Address to listen on host:port
+        #[arg(long, default_value = "127.0.0.1:4433")]
+        bind: String,
+        /// Server certificate (PEM or DER)
+        #[arg(long)]
+        cert: PathBuf,
+        /// Server private key (PKCS#8 PEM)
+        #[arg(long)]
+        key: PathBuf,
+        /// Additional certificate(s) to send in the Certificate message; repeatable
+        #[arg(long = "chain")]
+        chain: Vec<PathBuf>,
+        /// Request and require a client certificate issued by this CA; repeatable
+        #[arg(long = "client-ca")]
+        client_ca: Vec<PathBuf>,
+        /// Socket read timeout in seconds
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
     },
 }
 
@@ -735,6 +797,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Crl(cmd) => run_crl(cmd, pw),
         Commands::Ocsp(cmd) => run_ocsp(cmd, pw),
         Commands::Tsp(cmd) => run_tsp(cmd, pw),
+        Commands::Tls(cmd) => run_tls(cmd, pw),
     }
 }
 
@@ -2488,6 +2551,159 @@ fn run_pfx(cmd: PfxCmd, password: Option<&str>) -> Result<(), String> {
                 "Certificates: {}",
                 if encrypt_certs { "encrypted (PBES2, EncryptedData)" } else { "unencrypted (Data)" }
             );
+            Ok(())
+        }
+    }
+}
+
+fn run_tls(cmd: TlsCmd, password: Option<&str>) -> Result<(), String> {
+    match cmd {
+        TlsCmd::Client {
+            connect,
+            ca,
+            insecure,
+            cert,
+            key,
+            data,
+            out,
+            magma,
+            kuznyechik,
+            verbose,
+        } => {
+            if magma && kuznyechik {
+                return Err("TLS: choose either --magma or --kuznyechik".into());
+            }
+            let suites: Vec<tls::TlsSuite> = if magma {
+                vec![tls::TlsSuite::MagmaCtrOmac]
+            } else if kuznyechik {
+                vec![tls::TlsSuite::KuznyechikCtrOmac]
+            } else {
+                tls::TlsSuite::ALL.to_vec()
+            };
+            let ca_certs: Vec<Certificate> = ca
+                .iter()
+                .map(|p| load_cert(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !insecure && ca_certs.is_empty() {
+                return Err("TLS: provide --ca <cert> or use --insecure".into());
+            }
+            let client_identity = match (&cert, &key) {
+                (Some(c), Some(k)) => {
+                    let cert_obj = load_cert(c)?;
+                    let key_obj = load_key(k, password)?;
+                    if cert_obj.public_key != key_obj.public_key() {
+                        return Err("TLS: client certificate does not match private key".into());
+                    }
+                    Some((key_obj, cert_obj))
+                }
+                (None, None) => None,
+                _ => return Err("TLS: --cert and --key must be given together".into()),
+            };
+            let stream = std::net::TcpStream::connect(&connect)
+                .map_err(|e| format!("TLS: connect {}: {}", connect, e))?;
+            let ident_ref = client_identity.as_ref().map(|(k, c)| (k, c));
+            let mut conn =
+                tls::client_handshake_with_suites(stream, &ca_certs, insecure, ident_ref, &suites)?;
+            if verbose {
+                eprintln!("TLS version : 1.2");
+                eprintln!(
+                    "Cipher suite: {} (0x{:04x})",
+                    conn.suite.name(),
+                    conn.suite.id()
+                );
+                eprintln!("EMS         : {}", if conn.ems { "yes" } else { "no" });
+                if let Some(c) = &conn.peer_cert {
+                    eprintln!("Server cert : {}", c.subject.to_string_ldap());
+                }
+            }
+            let payload = match &data {
+                Some(p) => read(p)?,
+                None => {
+                    let mut b = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut b)
+                        .map_err(|e| e.to_string())?;
+                    b
+                }
+            };
+            if !payload.is_empty() {
+                conn.write_all(&payload)?;
+            }
+            conn.send_close_notify()?;
+            let mut response = Vec::new();
+            while let Some(chunk) = conn.read_record()? {
+                response.extend_from_slice(&chunk);
+            }
+            match &out {
+                Some(p) => {
+                    write(p, &response, true)?;
+                    if verbose {
+                        eprintln!("Saved {} bytes to {}", response.len(), p.display());
+                    }
+                }
+                None => {
+                    std::io::Write::write_all(&mut std::io::stdout(), &response)
+                        .map_err(|e| e.to_string())?;
+                    std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        }
+        TlsCmd::Server {
+            bind,
+            cert,
+            key,
+            chain,
+            client_ca,
+            timeout,
+        } => {
+            let cert_obj = load_cert(&cert)?;
+            let key_obj = load_key(&key, password)?;
+            if cert_obj.public_key != key_obj.public_key() {
+                return Err("TLS: server certificate does not match private key".into());
+            }
+            let chain_certs: Vec<Certificate> = chain
+                .iter()
+                .map(|p| load_cert(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let client_ca_certs: Vec<Certificate> = client_ca
+                .iter()
+                .map(|p| load_cert(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let listener = std::net::TcpListener::bind(&bind)
+                .map_err(|e| format!("TLS: bind {}: {}", bind, e))?;
+            let local = listener.local_addr().map_err(|e| e.to_string())?;
+            eprintln!("TLS server listening on {}", local);
+            let (stream, peer) = listener
+                .accept()
+                .map_err(|e| format!("TLS: accept: {}", e))?;
+            let dur = if timeout == 0 {
+                None
+            } else {
+                Some(std::time::Duration::from_secs(timeout))
+            };
+            stream.set_read_timeout(dur).ok();
+            stream.set_write_timeout(dur).ok();
+            let mut conn =
+                tls::server_handshake(stream, &key_obj, &cert_obj, &chain_certs, &client_ca_certs)?;
+            eprintln!("TLS client  : {}", peer);
+            eprintln!(
+                "Cipher suite: {} (0x{:04x})",
+                conn.suite.name(),
+                conn.suite.id()
+            );
+            eprintln!("EMS         : {}", if conn.ems { "yes" } else { "no" });
+            if let Some(c) = &conn.peer_cert {
+                eprintln!("Client cert : {}", c.subject.to_string_ldap());
+            }
+            loop {
+                match conn.read_record()? {
+                    Some(data) => conn.write_all(&data)?,
+                    None => {
+                        conn.send_close_notify()?;
+                        break;
+                    }
+                }
+            }
             Ok(())
         }
     }

@@ -195,19 +195,13 @@ impl PublicKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gost::hash::HashAlg;
 
     #[test]
     fn sign_verify_roundtrip() {
         for curve in Curve::ALL {
             let key = PrivateKey::generate(curve).unwrap();
             let pubk = key.public_key();
-            let hash = if curve.is_256() {
-                HashAlg::Streebog256
-            } else {
-                HashAlg::Streebog512
-            };
-            let digest = hash.digest(b"hello gost");
+            let digest = curve.hash_alg().digest(b"hello gost");
             let sig = key.sign_digest(&digest).unwrap();
             assert_eq!(sig.len(), curve.size() * 2);
             assert!(pubk.verify_digest(&digest, &sig).unwrap());

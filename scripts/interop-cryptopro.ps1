@@ -165,6 +165,11 @@ try {
     Run-Gost cms sign message.txt --key key512b.pem --cert cert512b.der -o sig512b.p7s --force
     Run-Gost cms sign message.txt --key key512c.pem --cert cert512c.der -o sig512c.p7s --force
 
+    # Legacy GOST R 34.10-2001 key (CryptoPro-A curve, GOST R 34.11-94 digest)
+    Run-Gost keygen --curve 256a2001 -o key2001.pem --force
+    Run-Gost cert self-signed --key key2001.pem --dn "CN=gostcp 2001, O=gostcp, C=RU" --der -o cert2001.der --force
+    Run-Gost cms sign message.txt --key key2001.pem --cert cert2001.der -o sig2001.p7s --force
+
     Write-Host "`n--- CryptoPro verifies gostcp certificates and CSR ---"
     Verify-Cert "cert 256-bit self-signed (-rc)" "cert256.der"
     Verify-Cert "cert 512-bit self-signed (-rc)" "cert512.der"
@@ -173,6 +178,7 @@ try {
     Verify-Cert "cert 256-bit TC26 paramSetA (Edwards form)" "cert256ed.der"
     Verify-Cert "cert 512-bit paramSetB" "cert512b.der"
     Verify-Cert "cert 512-bit paramSetC" "cert512c.der"
+    Verify-Cert "cert 256-bit GOST R 34.10-2001 (legacy)" "cert2001.der"
     $out = Run-Csp -rc -req req256.der
     Check "PKCS#10 request signature (-rc -req)" ($out -match "Signature was VERIFIED")
 
@@ -187,6 +193,7 @@ try {
     Verify-Cms "CMS attached, 256-bit TC26 paramSetA (Edwards form)" "sig256ed.p7s"
     Verify-Cms "CMS attached, 512-bit paramSetB" "sig512b.p7s"
     Verify-Cms "CMS attached, 512-bit paramSetC" "sig512c.p7s"
+    Verify-Cms "CMS attached, 256-bit GOST R 34.10-2001 + GOST R 34.11-94" "sig2001.p7s"
 
     Write-Host "`n--- Streebog hashes match CryptoPro ---"
     $ours256 = (& $exe hash message.txt | Out-String).Trim()
@@ -229,10 +236,11 @@ try {
     if ($TestCryptoProEncrypt) {
         Write-Host "`n--- CryptoPro encrypts to gostcp certificates; gostcp decrypts ---"
         foreach ($case in @(
-            @{ Name = "256-bit (CryptoPro-A)"; Cert = "cert256.der"; Key = "key256.pem" },
-            @{ Name = "512-bit (paramSetA)"; Cert = "cert512.der"; Key = "key512.pem" }
+            @{ Name = "256-bit (CryptoPro-A)"; Cert = "cert256.der"; Key = "key256.pem"; Tag = "cp-enc-256a" },
+            @{ Name = "512-bit (paramSetA)"; Cert = "cert512.der"; Key = "key512.pem"; Tag = "cp-enc-512a" },
+            @{ Name = "256-bit GOST R 34.10-2001 (legacy)"; Cert = "cert2001.der"; Key = "key2001.pem"; Tag = "cp-enc-2001" }
         )) {
-            $tag = if ($case.Key -eq "key256.pem") { "cp-enc-256a" } else { "cp-enc-512a" }
+            $tag = $case.Tag
             $imported = Import-Certificate -FilePath (Join-Path $work $case.Cert) -CertStoreLocation "Cert:\CurrentUser\My"
             try {
                 $out = Run-Csp -sfenc -encrypt -in message.txt -out "$tag.p7m" -cert $imported.Thumbprint

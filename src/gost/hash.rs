@@ -4,11 +4,16 @@ use streebog::{Digest, Streebog256, Streebog512};
 
 pub const OID_STREEBOG_256: &str = "1.2.643.7.1.1.2.2";
 pub const OID_STREEBOG_512: &str = "1.2.643.7.1.1.2.3";
+/// GOST R 34.11-94 (used by legacy GOST R 34.10-2001 keys/signatures and in CryptoPro legacy PBE).
+pub const OID_GOST94: &str = "1.2.643.2.2.9";
+/// id-GostR3411-94-CryptoProParamSet (parameter set used by CryptoPro for GOST94).
+pub const OID_GOST94_CRYPTOPRO_PARAM: &str = "1.2.643.2.2.30.1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashAlg {
     Streebog256,
     Streebog512,
+    Gost94,
 }
 
 impl HashAlg {
@@ -16,6 +21,7 @@ impl HashAlg {
         match self {
             HashAlg::Streebog256 => OID_STREEBOG_256,
             HashAlg::Streebog512 => OID_STREEBOG_512,
+            HashAlg::Gost94 => OID_GOST94,
         }
     }
 
@@ -23,13 +29,14 @@ impl HashAlg {
         match oid {
             OID_STREEBOG_256 => Some(HashAlg::Streebog256),
             OID_STREEBOG_512 => Some(HashAlg::Streebog512),
+            OID_GOST94 | OID_GOST94_CRYPTOPRO_PARAM => Some(HashAlg::Gost94),
             _ => None,
         }
     }
 
     pub fn size(self) -> usize {
         match self {
-            HashAlg::Streebog256 => 32,
+            HashAlg::Streebog256 | HashAlg::Gost94 => 32,
             HashAlg::Streebog512 => 64,
         }
     }
@@ -38,6 +45,7 @@ impl HashAlg {
         match self {
             HashAlg::Streebog256 => streebog256(data).to_vec(),
             HashAlg::Streebog512 => streebog512(data).to_vec(),
+            HashAlg::Gost94 => gost94_digest(data).to_vec(),
         }
     }
 
@@ -45,8 +53,17 @@ impl HashAlg {
         match self {
             HashAlg::Streebog256 => "Streebog-256",
             HashAlg::Streebog512 => "Streebog-512",
+            HashAlg::Gost94 => "GOST R 34.11-94",
         }
     }
+}
+
+pub fn gost94_digest(data: &[u8]) -> [u8; 32] {
+    use gost94::{Digest, Gost94CryptoPro};
+    let out = Gost94CryptoPro::digest(data);
+    let mut r = [0u8; 32];
+    r.copy_from_slice(&out);
+    r
 }
 
 pub fn streebog256(data: &[u8]) -> [u8; 32] {

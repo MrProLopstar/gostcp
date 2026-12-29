@@ -41,10 +41,26 @@ pub fn vko_raw(priv_key: &PrivateKey, peer: &PublicKey, ukm: &[u8]) -> Result<Ve
 
 
 /// CryptoPro VKO key: Streebog-256 of the raw shared secret (32 bytes).
-/// This is what CryptoPro CMS key transport uses for both 256- and 512-bit keys.
+/// This is what CryptoPro CMS key transport uses for 2012 keys (both 256- and
+/// 512-bit).
 pub fn vko_key(priv_key: &PrivateKey, peer: &PublicKey, ukm: &[u8]) -> Result<[u8; 32], String> {
     let raw = vko_raw(priv_key, peer, ukm)?;
     Ok(streebog256(&raw))
+}
+
+/// VKO key for the key's curve: Streebog-256 for 2012 keys, GOST R 34.11-94
+/// for legacy GOST R 34.10-2001 keys.
+pub fn vko_key_for_curve(
+    priv_key: &PrivateKey,
+    peer: &PublicKey,
+    ukm: &[u8],
+) -> Result<[u8; 32], String> {
+    if priv_key.curve == super::curve::Curve::P256A2001 {
+        let raw = vko_raw(priv_key, peer, ukm)?;
+        Ok(super::hash::gost94_digest(&raw))
+    } else {
+        vko_key(priv_key, peer, ukm)
+    }
 }
 
 #[cfg(test)]

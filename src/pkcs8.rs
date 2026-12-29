@@ -23,21 +23,16 @@ pub fn encode_private_key_pkcs8(key: &PrivateKey) -> Vec<u8> {
     let curve = key.curve;
     let alg = seq(&[
         der::oid(curve.key_oid()),
-        seq(&[der::oid(curve.param_oid()), der::oid(curve_hash_oid(curve))]),
+        seq(&[
+            der::oid(curve.param_oid()),
+            der::oid(curve.gost_hash_param_oid()),
+        ]),
     ]);
     seq(&[
         der::integer_u64(0),
         alg,
         der::octet_string(&key.to_bytes_le()),
     ])
-}
-
-fn curve_hash_oid(curve: Curve) -> &'static str {
-    if curve.is_256() {
-        "1.2.643.7.1.1.2.2"
-    } else {
-        "1.2.643.7.1.1.2.3"
-    }
 }
 
 /// Encrypt a private key into PKCS#8 EncryptedPrivateKeyInfo DER.

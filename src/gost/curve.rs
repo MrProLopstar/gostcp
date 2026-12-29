@@ -23,6 +23,10 @@ pub const OID_KEY_256: &str = "1.2.643.7.1.1.1.1";
 pub const OID_KEY_512: &str = "1.2.643.7.1.1.1.2";
 pub const OID_SIG_256: &str = "1.2.643.7.1.1.3.2";
 pub const OID_SIG_512: &str = "1.2.643.7.1.1.3.3";
+/// id-GostR3410-2001 (legacy GOST R 34.10-2001 public key algorithm).
+pub const OID_KEY_2001: &str = "1.2.643.2.2.19";
+/// id-GostR3411-94-with-GostR3410-2001 (legacy signature algorithm).
+pub const OID_SIG_2001: &str = "1.2.643.2.2.3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Curve {
@@ -40,20 +44,24 @@ pub enum Curve {
     P512B,
     /// id-tc26-gost-3410-2012-512-paramSetC (twisted Edwards, Weierstrass form).
     P512C,
+    /// Legacy GOST R 34.10-2001 key on the CryptoPro-A curve (same curve as
+    /// `P256A`, but legacy OIDs and GOST R 34.11-94 digest).
+    P256A2001,
 }
 
 impl Curve {
-    pub const ALL: [Curve; 5] = [
+    pub const ALL: [Curve; 6] = [
         Curve::P256A,
         Curve::P256Ed,
         Curve::P512A,
         Curve::P512B,
         Curve::P512C,
+        Curve::P256A2001,
     ];
 
     pub fn size(self) -> usize {
         match self {
-            Curve::P256A | Curve::P256Ed => 32,
+            Curve::P256A | Curve::P256Ed | Curve::P256A2001 => 32,
             Curve::P512A | Curve::P512B | Curve::P512C => 64,
         }
     }
@@ -62,7 +70,7 @@ impl Curve {
         self.size() == 32
     }
 
-    /// CLI name: `256a`, `256ed`, `512a`, `512b`, `512c`.
+    /// CLI name: `256a`, `256ed`, `512a`, `512b`, `512c`, `256a2001`.
     pub fn short_name(self) -> &'static str {
         match self {
             Curve::P256A => "256a",
@@ -70,6 +78,7 @@ impl Curve {
             Curve::P512A => "512a",
             Curve::P512B => "512b",
             Curve::P512C => "512c",
+            Curve::P256A2001 => "256a2001",
         }
     }
 
@@ -80,6 +89,7 @@ impl Curve {
             "512a" | "512" => Some(Curve::P512A),
             "512b" => Some(Curve::P512B),
             "512c" => Some(Curve::P512C),
+            "256a2001" | "2001" | "256-2001" | "256-2001a" | "gost2001" => Some(Curve::P256A2001),
             _ => None,
         }
     }
@@ -87,7 +97,7 @@ impl Curve {
     /// OID written into SPKI / PKCS#8.
     pub fn param_oid(self) -> &'static str {
         match self {
-            Curve::P256A => OID_PARAM_256_CRYPTOPRO_A,
+            Curve::P256A | Curve::P256A2001 => OID_PARAM_256_CRYPTOPRO_A,
             Curve::P256Ed => OID_PARAM_256_A,
             Curve::P512A => OID_PARAM_512_A,
             Curve::P512B => OID_PARAM_512_B,
@@ -99,9 +109,29 @@ impl Curve {
     pub fn tc26_param_oid(self) -> &'static str {
         match self {
             Curve::P256A | Curve::P256Ed => OID_PARAM_256_A,
+            Curve::P256A2001 => OID_PARAM_256_CRYPTOPRO_A,
             Curve::P512A => OID_PARAM_512_A,
             Curve::P512B => OID_PARAM_512_B,
             Curve::P512C => OID_PARAM_512_C,
+        }
+    }
+
+    /// Hash algorithm bound to the key/signature for this curve.
+    pub fn hash_alg(self) -> super::hash::HashAlg {
+        use super::hash::HashAlg;
+        match self {
+            Curve::P256A | Curve::P256Ed => HashAlg::Streebog256,
+            Curve::P512A | Curve::P512B | Curve::P512C => HashAlg::Streebog512,
+            Curve::P256A2001 => HashAlg::Gost94,
+        }
+    }
+
+    /// OID of the hash parameter written into GOSTKeyParams (SPKI / PKCS#8):
+    /// Streebog OID for 2012 keys, CryptoPro GOST94 param-set OID for 2001 keys.
+    pub fn gost_hash_param_oid(self) -> &'static str {
+        match self {
+            Curve::P256A2001 => super::hash::OID_GOST94_CRYPTOPRO_PARAM,
+            other => other.hash_alg().oid(),
         }
     }
 
@@ -121,6 +151,7 @@ impl Curve {
         match self {
             Curve::P256A | Curve::P256Ed => OID_KEY_256,
             Curve::P512A | Curve::P512B | Curve::P512C => OID_KEY_512,
+            Curve::P256A2001 => OID_KEY_2001,
         }
     }
 
@@ -141,16 +172,22 @@ impl Curve {
                 },
                 None => Some(Curve::P512A),
             },
+            OID_KEY_2001 => match param_oid {
+                None | Some(OID_PARAM_256_CRYPTOPRO_A) | Some(OID_PARAM_256_CRYPTOPRO_XCH_A) => {
+                    Some(Curve::P256A2001)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
 
     /// OID of the signature-with-digest algorithm (certificate / CMS).
     pub fn sig_oid(self) -> &'static str {
-        if self.is_256() {
-            OID_SIG_256
-        } else {
-            OID_SIG_512
+        match self {
+            Curve::P512A | Curve::P512B | Curve::P512C => OID_SIG_512,
+            Curve::P256A2001 => OID_SIG_2001,
+            _ => OID_SIG_256,
         }
     }
 
@@ -164,13 +201,14 @@ impl Curve {
         match oid {
             OID_SIG_256 => Some(Curve::P256A),
             OID_SIG_512 => Some(Curve::P512A),
+            OID_SIG_2001 => Some(Curve::P256A2001),
             _ => None,
         }
     }
 
     pub fn params(self) -> Params {
         match self {
-            Curve::P256A => Params::p256a(),
+            Curve::P256A | Curve::P256A2001 => Params::p256a(),
             Curve::P256Ed => Params::p256ed(),
             Curve::P512A => Params::p512a(),
             Curve::P512B => Params::p512b(),

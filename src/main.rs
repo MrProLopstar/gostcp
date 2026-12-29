@@ -44,7 +44,7 @@ enum Commands {
         #[arg(long = "512")]
         alg512: bool,
         /// Curve: 256a (CryptoPro-A, default), 256ed (TC26 paramSetA),
-        /// 512a, 512b, 512c
+        /// 512a, 512b, 512c, 256a2001 (legacy GOST R 34.10-2001 key)
         #[arg(long)]
         curve: Option<String>,
         #[arg(short, long, default_value = "key.pem")]
@@ -378,8 +378,14 @@ fn run(cli: Cli) -> Result<(), String> {
             let pem_text = pkcs8::key_to_pem_protected(&key, pw, iterations)?;
             write(&out, pem_text.as_bytes(), force)?;
             let pk = key.public_key();
+            let alg_label = if curve == Curve::P256A2001 {
+                "GOST R 34.10-2001"
+            } else {
+                "GOST R 34.10-2012"
+            };
             println!(
-                "Generated GOST R 34.10-2012 key ({}-bit, curve {})",
+                "Generated {} key ({}-bit, curve {})",
+                alg_label,
                 curve.size() * 8,
                 curve.tc26_param_oid()
             );
@@ -634,8 +640,12 @@ fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
 
 fn resolve_curve(curve: Option<&str>, alg512: bool) -> Result<Curve, String> {
     match curve {
-        Some(name) => Curve::from_name(name)
-            .ok_or_else(|| format!("unknown curve '{}' (use 256a, 256ed, 512a, 512b, 512c)", name)),
+        Some(name) => Curve::from_name(name).ok_or_else(|| {
+            format!(
+                "unknown curve '{}' (use 256a, 256ed, 512a, 512b, 512c, 256a2001)",
+                name
+            )
+        }),
         None if alg512 => Ok(Curve::P512A),
         None => Ok(Curve::P256A),
     }
@@ -648,6 +658,7 @@ fn curve_name(c: Curve) -> &'static str {
         Curve::P512A => "512-bit, paramSetA",
         Curve::P512B => "512-bit, paramSetB",
         Curve::P512C => "512-bit, paramSetC",
+        Curve::P256A2001 => "256-bit, CryptoPro-A (GOST R 34.10-2001)",
     }
 }
 
@@ -657,6 +668,8 @@ fn sig_alg_name(oid: &str) -> &'static str {
         "1.2.643.7.1.1.3.3" => "GOST R 34.10-2012 512 + Streebog-512",
         "1.2.643.7.1.1.1.1" => "GOST R 34.10-2012 256 (TC26 CMS key algorithm)",
         "1.2.643.7.1.1.1.2" => "GOST R 34.10-2012 512 (TC26 CMS key algorithm)",
+        "1.2.643.2.2.3" => "GOST R 34.10-2001 + GOST R 34.11-94",
+        "1.2.643.2.2.19" => "GOST R 34.10-2001 (legacy key algorithm)",
         _ => "unknown",
     }
 }

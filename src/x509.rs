@@ -2,7 +2,6 @@
 
 use crate::der::{self, expect, parse_one, seq, Tlv};
 use crate::gost::curve::Curve;
-use crate::gost::hash::HashAlg;
 use crate::gost::sign::PublicKey;
 use crate::gost::{streebog256, PrivateKey};
 
@@ -153,11 +152,7 @@ impl Name {
 /// keyEncryptionAlgorithm for CryptoPro key transport).
 pub fn key_algorithm_identifier(pubkey: &PublicKey) -> Vec<u8> {
     let curve = pubkey.curve;
-    let hash_oid = if curve.is_256() {
-        "1.2.643.7.1.1.2.2"
-    } else {
-        "1.2.643.7.1.1.2.3"
-    };
+    let hash_oid = curve.gost_hash_param_oid();
     let params = seq(&[der::oid(curve.param_oid()), der::oid(hash_oid)]);
     seq(&[der::oid(curve.key_oid()), params])
 }
@@ -455,12 +450,7 @@ impl Certificate {
                 self.signature_alg, curve
             ));
         }
-        let hash = if curve.is_256() {
-            HashAlg::Streebog256
-        } else {
-            HashAlg::Streebog512
-        };
-        let digest = hash.digest(&self.tbs);
+        let digest = curve.hash_alg().digest(&self.tbs);
         if issuer.public_key.verify_digest(&digest, &self.signature)? {
             Ok(())
         } else {
@@ -603,12 +593,7 @@ pub fn build_certificate(spec: &CertSpec) -> Result<Vec<u8>, String> {
         der::ctx(3, true, &extensions_seq),
     ]);
 
-    let hash = if spec.issuer_key.curve.is_256() {
-        HashAlg::Streebog256
-    } else {
-        HashAlg::Streebog512
-    };
-    let digest = hash.digest(&tbs);
+    let digest = spec.issuer_key.curve.hash_alg().digest(&tbs);
     let sig = spec.issuer_key.sign_digest(&digest)?;
 
     Ok(seq(&[tbs, sig_alg, der::bit_string(&sig)]))
@@ -706,12 +691,7 @@ pub fn create_csr(key: &PrivateKey, dn: &str) -> Result<Vec<u8>, String> {
         encode_spki(&pubkey),
         der::ctx(0, true, &[]), // attributes [0] IMPLICIT SET OF Attribute (empty)
     ]);
-    let hash = if key.curve.is_256() {
-        HashAlg::Streebog256
-    } else {
-        HashAlg::Streebog512
-    };
-    let sig = key.sign_digest(&hash.digest(&cri))?;
+    let sig = key.sign_digest(&key.curve.hash_alg().digest(&cri))?;
     let sig_alg = seq(&[der::oid(key.curve.sig_oid())]);
     Ok(seq(&[cri, sig_alg, der::bit_string(&sig)]))
 }

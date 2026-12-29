@@ -497,6 +497,12 @@ enum CmsCmd {
         /// Check signer certificate revocation against CRL file(s)
         #[arg(long = "crl")]
         crl: Vec<PathBuf>,
+        /// Check signer certificate revocation against OCSP response file(s)
+        #[arg(long = "ocsp")]
+        ocsp: Vec<PathBuf>,
+        /// Delegated OCSP responder certificate(s) for --ocsp
+        #[arg(long = "responder")]
+        responder: Vec<PathBuf>,
         /// Do not fail if the certificate is outside its validity period
         #[arg(long)]
         ignore_expiry: bool,
@@ -1968,6 +1974,8 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             ca,
             cert,
             crl: crl_files,
+            ocsp: ocsp_files,
+            responder,
             ignore_expiry,
             content_out,
             quiet,
@@ -1975,6 +1983,14 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             let crl_list: Vec<crl::Crl> = crl_files
                 .iter()
                 .map(|p| crl::load_crl(&read(p)?))
+                .collect::<Result<Vec<_>, _>>()?;
+            let ocsp_list: Vec<ocsp::OcspResponse> = ocsp_files
+                .iter()
+                .map(|p| load_ocsp_response(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let responder_certs: Vec<Certificate> = responder
+                .iter()
+                .map(|p| load_cert(p))
                 .collect::<Result<Vec<_>, _>>()?;
             let cms_data = pem::der_or_pem(&read(&signature)?)?;
             let detached_data = match &detached {
@@ -2051,6 +2067,64 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                         ));
                     }
                 }
+                let mut ocsp_checked = false;
+                if !ocsp_list.is_empty() {
+                    'ocsp_search: for resp in &ocsp_list {
+                        let candidates = ca_certs
+                            .iter()
+                            .chain(extra_certs.iter())
+                            .chain(std::iter::once(signer_cert));
+                        for cand in candidates {
+                            let responder_opts: Vec<Option<&Certificate>> = std::iter::once(None)
+                                .chain(responder_certs.iter().map(Some))
+                                .collect();
+                            for resp_opt in responder_opts {
+                                let Ok(basic) = resp.verify(cand, resp_opt) else {
+                                    continue;
+                                };
+                                let Some(sr) = basic.find_status(cand, &signer_cert.serial) else {
+                                    continue;
+                                };
+                                if !sr.is_valid_at(now) && !ignore_expiry {
+                                    return Err(format!(
+                                        "OCSP response is outside its validity period ({} .. {})",
+                                        ocsp::format_time(sr.this_update),
+                                        sr.next_update
+                                            .map(ocsp::format_time)
+                                            .unwrap_or_else(|| "no nextUpdate".to_string())
+                                    ));
+                                }
+                                match sr.status {
+                                    ocsp::CertStatus::Good => {
+                                        ocsp_checked = true;
+                                        break 'ocsp_search;
+                                    }
+                                    ocsp::CertStatus::Revoked => {
+                                        return Err(format!(
+                                            "signer certificate is REVOKED (OCSP, revocation date {}, reason {:?})",
+                                            sr.revocation_time
+                                                .map(ocsp::format_time)
+                                                .unwrap_or_else(|| "-".to_string()),
+                                            sr.revocation_reason
+                                        ));
+                                    }
+                                    ocsp::CertStatus::Unknown => {
+                                        return Err(
+                                            "OCSP responder reports signer certificate status unknown"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !ocsp_checked {
+                        return Err(format!(
+                            "no valid OCSP response from the signer certificate issuer ('{}') was provided",
+                            signer_cert.issuer.to_string_ldap()
+                        ));
+                    }
+                }
                 if quiet {
                     println!("OK");
                 } else {
@@ -2086,10 +2160,14 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                     } else {
                         println!("Chain     : not checked (no --ca given)");
                     }
-                    if revocation_checked {
+                    if revocation_checked && ocsp_checked {
+                        println!("Revocation: OK (not revoked, CRL and OCSP checked)");
+                    } else if revocation_checked {
                         println!("Revocation: OK (not revoked, CRL checked)");
+                    } else if ocsp_checked {
+                        println!("Revocation: OK (not revoked, OCSP checked)");
                     } else {
-                        println!("Revocation: not checked (no --crl given)");
+                        println!("Revocation: not checked (no --crl/--ocsp given)");
                     }
                 }
             }

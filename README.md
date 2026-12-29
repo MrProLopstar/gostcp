@@ -8,7 +8,7 @@
 паролем (PBES2/PBKDF2, RFC 9337) и контейнеры PKCS#12/PFX (RFC 9548 и импорт PFX КриптоПро CSP).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.11.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + все наборы параметров 256/512, равномерная лестница ECC)**. Лицензия: **MIT**.
+Статус: **v0.12.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + все наборы параметров 256/512, равномерная лестница ECC)**. Лицензия: **MIT**.
 
 ---
 
@@ -29,7 +29,7 @@
 | TC26 CMS (R 1323565.1.023/1.025): `KeyAgreeRecipientInfo` (временный или статический originator) и `KeyTransRecipientInfo` с `kexp15` (KExp15/KImp15, Магма/Кузнечик), контент `CTR-ACPKM(-OMAC)`, OMAC-тег в `unprotectedAttrs` (`1.2.643.7.1.0.6.1.1`); расшифровка примеров gost-engine `tc26_cms` (`a211`, `a221`, `a231`, `a241`, `a74`), шифрование `--tc26` (KTRI или `--tc26-kari`) | `gostcp cms encrypt --tc26 kuznyechik\|magma [--tc26-kari]`, `cms decrypt [--originator cert]` |
 | PKCS#12/PFX: создание (сертификаты открыто или в `EncryptedData` по `--encrypt-certs`), просмотр, извлечение ключа и сертификатов (RFC 9548: PBES2/Кузнечик/Магма, HMAC-Streebog-512 MAC); чтение PFX КриптоПро CSP (legacy keybag `1.2.840.113549.1.12.1.80` + RC2-40-CBC cert bags) | `gostcp pfx export`, `gostcp pfx info`, `gostcp pfx extract` |
 | CRL (X.509 v2, в т.ч. CRL КриптоПро): разбор, проверка подписи и срока, выпуск CRL мини-CA, проверка отзыва сертификата и подписанта CMS | `gostcp crl info`, `crl verify`, `crl issue`, `cert verify --crl`, `cms verify --crl` |
-| OCSP (RFC 6960): запросы, разбор и проверка BasicOCSPResponse, выпуск ответа (good/revoked/unknown), делегированный responder с EKU `id-kp-OCSPSigning`, проверка отзыва сертификата (`cert verify --ocsp`) | `gostcp ocsp request`, `ocsp info`, `ocsp verify`, `ocsp issue`, `cert verify --ocsp` |
+| OCSP (RFC 6960): запросы, разбор и проверка BasicOCSPResponse, выпуск ответа (good/revoked/unknown), делегированный responder с EKU `id-kp-OCSPSigning`, проверка отзыва сертификата (`cert verify --ocsp`) и подписанта CMS (`cms verify --ocsp [--responder cert]`) | `gostcp ocsp request`, `ocsp info`, `ocsp verify`, `ocsp issue`, `cert verify --ocsp`, `cms verify --ocsp` |
 | Метки времени RFC 3161 (TSP): запросы TimeStampReq, разбор и проверка TimeStampResp/токена (CMS SignedData с `id-ct-TSTInfo`), выпуск ответа TSA, проверка imprint/nonce/цепочки; CAdES-T — метка времени подписи в `unsignedAttrs` (`--tsa-cert`/`--tsa-key`) и её проверка в `cms verify` | `gostcp tsp request`, `tsp info`, `tsp verify`, `tsp issue`, `cms sign --tsa-cert ... --tsa-key ...` |
 
 ### Проверено эталонными векторами и реальным КриптоПро CSP
@@ -44,7 +44,7 @@
 - **ГОСТ Р 34.11-94** — совпадает с `csptest -hash -alg GOST94_256`.
 - **Реальный CRL УЦ ФНС** (14 058 записей, CRL number 0x0CCE, подпись 2012-256): `gostcp crl info` разбирает, `gostcp crl verify` подтверждает подпись сертификатом УЦ ФНС.
 - **TC26 CMS из gost-engine** (`tcl_tests/tc26_cms`): `gostcp cms decrypt` расшифровывает `encrypted_keyagree_a211.pem` (KARI + Кузнечик kexp15, 512 бит), `encrypted_keyagree_a221.pem` (KARI + Магма kexp15, 256 бит Edwards, `--originator`), `encrypted_keytrans_a231.pem`, `encrypted_keytrans_a241.pem`, `encrypted_keytrans_r1323565_a74.pem` (KTRI + kexp15, Кузнечик/Магма ACPKM(-OMAC)) — результат совпадает с `plain/text_decrypted.plain`; `cms digest-verify` проверяет `hashed_a311.pem`/`hashed_a321.pem` (Стрибог-256/512); `cms decrypt-data` расшифровывает `encrypted_kuznyechik_a421.pem` и `encrypted_magma_a411.pem` (ключ из `encryption_key.hex` — little-endian, т.е. в обратном порядке байт); KExp15/KImp15 проверены векторами R 1323565.1.017-2018 B.1/B.2.
-- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **100/100 PASS**:
+- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **102/102 PASS**:
   - КриптоПро проверяет наши сертификаты **всех 11 наборов параметров** (256a/256ed/256b/256c/256d/512a/512b/512c, legacy 256a2001/256b2001/256c2001), CA, leaf от нашего CA (`-rc`) и подпись PKCS#10 (`-rc -req`);
   - КриптоПро проверяет наши CMS-подписи: attached/detached 256a, `--cades-strict`, attached/detached 512a, сертификат от CA, plain PKCS#7 `--no-attrs`, а также подписи на **256ed, 256b, 256c, 256d, 512b, 512c, 256a2001, 256b2001, 256c2001** (`-sfsign -verify`);
   - хеши Стрибог-256/512 совпадают с `csptest -hash -alg GOST12_256/512`;
@@ -52,7 +52,7 @@
   - `gostcp cms verify` проверяет TC26 CMS-примеры из gost-engine (`signed_a111.pem` 512 бит и `signed_a121.pem` 256 бит Edwards);
   - сценарии с парольной защитой ключей, `key protect/unprotect`, PFX (открытые и зашифрованные сертификаты), несколько получателей CMS, цепочка Root → Intermediate → Leaf при `cms verify --ca ... --cert ...` и `--content-out`;
   - CRL: выпуск, проверка подписи, проверка отзыва в `cms verify --crl` и `cert verify --crl` (включая отказ при отозванном сертификате и при CRL чужого издателя);
-  - OCSP: запрос `ocsp request` → `ocsp info`, выпуск ответа → `ocsp verify`, `cert verify --ocsp` (good проходит, revoked отклоняется), отказ при ответе чужого CA, делегированный responder с EKU `id-kp-OCSPSigning` (без EKU отклоняется);
+  - OCSP: запрос `ocsp request` → `ocsp info`, выпуск ответа → `ocsp verify`, `cert verify --ocsp` (good проходит, revoked отклоняется), отказ при ответе чужого CA, делегированный responder с EKU `id-kp-OCSPSigning` (без EKU отклоняется), `cms verify --ocsp` (good проходит, revoked отклоняется);
   - TSP/CAdES-T: `tsp request` → `tsp issue` → `tsp verify` (imprint, nonce, цепочка; неверный nonce отклоняется); `cms sign --tsa-cert/--tsa-key` создаёт CAdES-T-подпись, `cms verify` подтверждает метку времени; КриптоПро (`-sfsign -verify`) проверяет CAdES-T-подпись с меткой времени;
   - TC26 CMS: `cms encrypt --tc26 kuznyechik|magma` (kexp15 + CTR-ACPKM-OMAC) → `cms decrypt` (включая Edwards-кривую `256ed` и несколько получателей), отказ при подмене OMAC-тега; `--tc26-kari` (KeyAgreeRecipientInfo) — одиночный и несколько получателей;
   - DigestedData: `cms digest` (Стрибог-512) → `cms digest-verify`, отделённый контент (`--detached`), отказ при подмене дайджеста.
@@ -74,7 +74,7 @@
 cargo build --release        # бинарник: target\release\gostcp.exe
 cargo test                   # 55 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
 cargo test --release         # все 57 тестов, ~2 с
-pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 100 кросс-проверок с КриптоПро
+pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 102 кросс-проверки с КриптоПро
 ```
 
 Для скрипта нужен установленный КриптоПро CSP (`csptest.exe`, путь по умолчанию
@@ -126,6 +126,7 @@ gostcp ocsp issue --issuer-cert ca.pem --issuer-key ca.key --serial 1A2B3C --sta
 gostcp ocsp info ocsp-response.der
 gostcp ocsp verify --response ocsp-response.der --issuer ca.pem --serial 1A2B3C
 gostcp cert verify --cert leaf.pem --issuer ca.pem --ocsp ocsp-response.der
+gostcp cms verify doc.pdf.sig --ca ca.pem --ocsp ocsp-response.der
 # делегированный responder: сертификат с EKU ocspsigning
 gostcp cert issue --ca-cert ca.pem --ca-key ca.key --subject-key resp.key --dn "CN=OCSP Responder, C=RU" --eku ocspsigning -o ocsp-resp.pem
 gostcp ocsp issue --issuer-cert ca.pem --issuer-key ca.key --responder-cert ocsp-resp.pem --responder-key resp.key --serial 1A2B3C --status good -o ocsp-response.der
@@ -307,7 +308,7 @@ src/
   pem.rs                PEM
   main.rs               CLI (clap)
 scripts/
-  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (100 проверок)
+  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (102 проверки)
 ```
 
 ## Дорожная карта

@@ -412,6 +412,11 @@ try {
     Run-Gost keygen -o noeku.key --force
     Run-Gost cert issue --ca-cert root.pem --ca-key root.key --subject-key noeku.key --dn "CN=No EKU, O=gostcp, C=RU" -o noeku.pem --force
     Check "delegated responder without OCSPSigning EKU is rejected" ((Get-GostExitCode ocsp issue --issuer-cert root.pem --issuer-key root.key --responder-cert noeku.pem --responder-key noeku.key --serial $interSerial --status good -o ocsp-bad.der --force) -ne 0)
+    Run-Gost ocsp issue --issuer-cert inter.pem --issuer-key inter.key --serial $leaf2serial --status good -o ocsp-leaf-good.der --force
+    & $exe cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --ocsp ocsp-leaf-good.der --quiet | Out-Null
+    Check "cms verify with OCSP: signer not revoked" ($LASTEXITCODE -eq 0)
+    Run-Gost ocsp issue --issuer-cert inter.pem --issuer-key inter.key --serial $leaf2serial --status revoked --revocation-reason 1 -o ocsp-leaf-revoked.der --force
+    Check "cms verify rejects revoked signer (OCSP)" ((Get-GostExitCode cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --ocsp ocsp-leaf-revoked.der --quiet) -ne 0)
 
     Write-Host "`n--- RFC 3161 TSP and CAdES-T ---"
     Run-Gost tsp request --file message.txt --cert-req -o tsp-req.tsq --force

@@ -269,6 +269,33 @@ try {
     Run-Gost cms sign message.txt --key pfx-key.pem --cert pfx-cert.pem -o sig-pfx.p7s --force
     & $exe cms verify sig-pfx.p7s --quiet | Out-Null
     Check "CMS sign with key extracted from PFX and verify" ($LASTEXITCODE -eq 0)
+
+    Run-Gost pfx export --key key-enc.pem --password "test-pass" --cert cert-enc.pem -o test-enc-certs.pfx --iterations 1000 --encrypt-certs --force
+    & $exe pfx info test-enc-certs.pfx --password "test-pass" | Out-Null
+    Check "PFX with encrypted cert bag (EncryptedData/PBES2)" ($LASTEXITCODE -eq 0)
+
+    Run-Gost key protect key256.pem --password "prot-pass" --iterations 1000 -o key-prot.pem --force
+    & $exe pubkey key-prot.pem --password "prot-pass" | Out-Null
+    Check "key protect -> encrypted key opens with password" ($LASTEXITCODE -eq 0)
+    Run-Gost key unprotect key-prot.pem --password "prot-pass" -o key-unprot.pem --force
+    $p1 = (& $exe pubkey key256.pem | Out-String)
+    $p2 = (& $exe pubkey key-unprot.pem | Out-String)
+    Check "key unprotect restores the same public key" ($p1 -eq $p2)
+
+    Write-Host "`n--- CMS verify: intermediate CA chain and content output ---"
+    Run-Gost keygen -o root.key --force
+    Run-Gost cert self-signed --key root.key --dn "CN=gostcp test Root CA, O=gostcp, C=RU" --ca -o root.pem --force
+    Run-Gost keygen -o inter.key --force
+    Run-Gost cert issue --ca-cert root.pem --ca-key root.key --subject-key inter.key --dn "CN=gostcp test Intermediate CA, O=gostcp, C=RU" --ca -o inter.pem --force
+    Run-Gost keygen -o leaf2.key --force
+    Run-Gost cert issue --ca-cert inter.pem --ca-key inter.key --subject-key leaf2.key --dn "CN=gostcp test Leaf 2, O=gostcp, C=RU" -o leaf2.pem --force
+    Run-Gost cms sign message.txt --key leaf2.key --cert leaf2.pem -o sig-leaf2.p7s --force
+    & $exe cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --quiet | Out-Null
+    Check "CMS verify with root CA + intermediate CA via --cert" ($LASTEXITCODE -eq 0)
+    Check "CMS verify fails without the intermediate" ((Get-GostExitCode cms verify sig-leaf2.p7s --ca root.pem --quiet) -ne 0)
+    & $exe cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --content-out content-out.txt --quiet | Out-Null
+    Check "CMS verify --content-out extracts the signed content" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash content-out.txt).Hash))
 }
 finally {
     Pop-Location

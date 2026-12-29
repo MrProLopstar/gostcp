@@ -182,6 +182,38 @@ pub struct VerifyResult {
     pub inside_content: bool,
 }
 
+/// Extract the signed content from a CMS SignedData message (or return the
+/// supplied detached data). Does not verify the signature.
+pub fn extract_content(cms_der: &[u8], detached_data: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
+    expect(outer, 0x30, "ContentInfo")?;
+    let ci = der::children(outer.content)?;
+    if ci.len() < 2 {
+        return Err("CMS: bad ContentInfo".into());
+    }
+    if der::tlv_oid(ci[0])? != OID_SIGNED_DATA {
+        return Err("CMS: not SignedData".into());
+    }
+    let inner = expect(ci[1], 0xa0, "[0] EXPLICIT SignedData")?;
+    let sd_tlv = parse_one(inner.content)?;
+    expect(sd_tlv, 0x30, "SignedData")?;
+    let sd = der::children(sd_tlv.content)?;
+    if sd.len() < 3 {
+        return Err("CMS: SignedData too short".into());
+    }
+    let encap = expect(sd[2], 0x30, "EncapsulatedContentInfo")?;
+    let ep = der::children(encap.content)?;
+    if ep.len() >= 2 && ep[1].tag == 0xa0 {
+        let oct = parse_one(ep[1].content)?;
+        expect(oct, 0x04, "eContent OCTET STRING")?;
+        Ok(oct.content.to_vec())
+    } else if let Some(d) = detached_data {
+        Ok(d.to_vec())
+    } else {
+        Err("CMS: detached signature, data must be supplied with --detached".into())
+    }
+}
+
 fn parse_attribute_values(attr: Tlv<'_>) -> Result<(String, Vec<Tlv<'_>>), String> {
     expect(attr, 0x30, "Attribute")?;
     let parts = der::children(attr.content)?;

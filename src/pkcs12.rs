@@ -286,6 +286,18 @@ pub fn create_pfx(
     password: &str,
     iterations: u32,
 ) -> Result<Vec<u8>, String> {
+    create_pfx_opts(key, certs, password, iterations, false)
+}
+
+/// Like `create_pfx`, but optionally stores the certificate bag(s) inside
+/// password-encrypted `EncryptedData` (PBES2), as in RFC 9548 Appendix A.3.
+pub fn create_pfx_opts(
+    key: Option<&PrivateKey>,
+    certs: &[Vec<u8>],
+    password: &str,
+    iterations: u32,
+    encrypt_certs: bool,
+) -> Result<Vec<u8>, String> {
     if iterations == 0 {
         return Err("PFX: iteration count must be positive".into());
     }
@@ -293,7 +305,21 @@ pub fn create_pfx(
     if !certs.is_empty() {
         let bags: Vec<Vec<u8>> = certs.iter().map(|c| cert_bag(c)).collect();
         let safe_contents = seq(&bags);
-        safe_infos.push(data_content_info(&safe_contents));
+        if encrypt_certs {
+            let (algid, ct) = pbes2::encrypt_pbes2(&safe_contents, password, iterations)?;
+            let eci = seq(&[
+                der::oid(OID_DATA),
+                algid,
+                der::tlv(0x80, &ct), // encryptedContent [0] IMPLICIT OCTET STRING
+            ]);
+            let enc_data = seq(&[der::integer_u64(0), eci]);
+            safe_infos.push(seq(&[
+                der::oid(OID_ENCRYPTED_DATA),
+                der::ctx(0, true, &enc_data),
+            ]));
+        } else {
+            safe_infos.push(data_content_info(&safe_contents));
+        }
     }
     if let Some(key) = key {
         let pkcs8_plain = pkcs8::encode_private_key_pkcs8(key);
@@ -389,6 +415,17 @@ mod tests {
         let parsed = parse_pfx(&pfx, "pw").unwrap();
         assert_eq!(parsed.certs, vec![cert]);
         assert_eq!(parsed.keys.len(), 1);
+        assert_eq!(parsed.keys[0].public_key(), key.public_key());
+        assert!(parse_pfx(&pfx, "bad").is_err());
+    }
+
+    #[test]
+    fn pfx_encrypted_certs_option_roundtrip() {
+        let key = PrivateKey::generate(Curve::P256A).unwrap();
+        let cert = create_self_signed(&key, "CN=EncCertOpt, O=gostcp, C=RU", 30, false).unwrap();
+        let pfx = create_pfx_opts(Some(&key), &[cert.clone()], "pw", 5, true).unwrap();
+        let parsed = parse_pfx(&pfx, "pw").unwrap();
+        assert_eq!(parsed.certs, vec![cert]);
         assert_eq!(parsed.keys[0].public_key(), key.public_key());
         assert!(parse_pfx(&pfx, "bad").is_err());
     }

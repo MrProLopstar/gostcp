@@ -8,7 +8,7 @@
 паролем (PBES2/PBKDF2, RFC 9337) и контейнеры PKCS#12/PFX (RFC 9548 и импорт PFX КриптоПро CSP).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.3.1 (ядро + CMS + PFX)**. Лицензия: **MIT**.
+Статус: **v0.3.2 (ядро + CMS + PFX)**. Лицензия: **MIT**.
 
 ---
 
@@ -18,14 +18,14 @@
 |---|---|
 | Стрибог-256 / Стрибог-512 | `gostcp hash`, `gostcp hash --512` |
 | Ключи ГОСТ Р 34.10-2012 на 5 кривых: `256a` (CryptoPro-A), `256ed` (TC26 paramSetA / Edwards), `512a`, `512b`, `512c` | `gostcp keygen [--curve ...]`, `gostcp pubkey` |
-| Защита приватного ключа паролем: PKCS#8 `EncryptedPrivateKeyInfo`, PBES2 + Кузнечик CTR-ACPKM-OMAC + PBKDF2-HMAC-Streebog-512 | `gostcp keygen --password ...`, `--password` у остальных команд, `GOSTCP_PASSWORD` |
+| Защита приватного ключа паролем: PKCS#8 `EncryptedPrivateKeyInfo`, PBES2 + Кузнечик CTR-ACPKM-OMAC + PBKDF2-HMAC-Streebog-512 | `gostcp keygen --password ...`, `gostcp key protect`, `gostcp key unprotect`, `--password` у остальных команд, `GOSTCP_PASSWORD` |
 | PBES2 с Кузнечиком и Магмой в CTR-ACPKM(-OMAC), PBKDF2-HMAC-Streebog-256/512, KDF_TREE, HMAC-Стрибог, ГОСТ Р 34.11-94 | библиотека `gostcp::gost::{hmac,kuznyechik,magma}`, `gostcp::pbes2` |
 | Сертификаты X.509 v3: самоподписанные (CA и leaf), выпуск через CA, CSR (PKCS#10) | `gostcp cert self-signed`, `issue`, `csr` |
 | Разбор и проверка подписи сертификата | `gostcp cert info`, `gostcp cert verify` |
 | CMS SignedData (CAdES-BES): вложенная и отсоединённая подпись, `--cades-strict`, `--no-attrs` | `gostcp cms sign`, `gostcp cms verify` |
-| Проверка подписи, поиск сертификата подписанта, проверка цепочки до доверенного CA, TC26-профиль (R 1323565.1.023) | `gostcp cms verify` |
+| Проверка подписи, поиск сертификата подписанта, проверка цепочки до доверенного CA (в т.ч. через промежуточные из `--cert`), извлечение подписанного содержимого (`--content-out`), TC26-профиль (R 1323565.1.023) | `gostcp cms verify` |
 | CMS EnvelopedData (CryptoPro key transport, VKO, key wrap, ГОСТ 28147-89 CFB), один или несколько получателей | `gostcp cms encrypt --recipient A --recipient B`, `gostcp cms decrypt` |
-| PKCS#12/PFX: создание, просмотр, извлечение ключа и сертификатов (RFC 9548: PBES2/Кузнечик/Магма, HMAC-Streebog-512 MAC); чтение PFX КриптоПро CSP (legacy keybag `1.2.840.113549.1.12.1.80` + RC2-40-CBC cert bags) | `gostcp pfx export`, `gostcp pfx info`, `gostcp pfx extract` |
+| PKCS#12/PFX: создание (сертификаты открыто или в `EncryptedData` по `--encrypt-certs`), просмотр, извлечение ключа и сертификатов (RFC 9548: PBES2/Кузнечик/Магма, HMAC-Streebog-512 MAC); чтение PFX КриптоПро CSP (legacy keybag `1.2.840.113549.1.12.1.80` + RC2-40-CBC cert bags) | `gostcp pfx export`, `gostcp pfx info`, `gostcp pfx extract` |
 
 ### Проверено эталонными векторами и реальным КриптоПро CSP
 
@@ -37,13 +37,13 @@
 - **RFC 7836** (HMAC-Стрибог-256/512, KDF_GOSTR3411_2012_256, KDF_TREE, VKO на 512 paramSetA) — совпадает.
 - **ГОСТ Р 34.12-2015** (Кузнечик/Магма), **RFC 7836 B.11** (ECB + MAC), **RFC 9189 A.2.2** (CryptoPro key wrap) — совпадает.
 - **ГОСТ Р 34.11-94** — совпадает с `csptest -hash -alg GOST94_256`.
-- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **38/38 PASS**:
+- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **44/44 PASS**:
   - КриптоПро проверяет наши сертификаты 256a, 512a, CA, leaf от нашего CA, 256ed, 512b, 512c (`-rc`) и подпись PKCS#10 (`-rc -req`);
   - КриптоПро проверяет наши CMS-подписи: attached/detached 256a, `--cades-strict`, attached/detached 512a, сертификат от CA, plain PKCS#7 `--no-attrs`, подписи на 256ed, 512b, 512c (`-sfsign -verify`);
   - хеши Стрибог-256/512 совпадают с `csptest -hash -alg GOST12_256/512`;
   - **шифрование**: КриптоПро шифрует файл на наши сертификаты 256a и 512a (`csptest -sfenc -encrypt`), `gostcp cms decrypt` расшифровывает результат; наш конверт EnvelopedData по ASN.1 совпадает с конвертом КриптоПро;
   - `gostcp cms verify` проверяет TC26 CMS-примеры из gost-engine (`signed_a111.pem` 512 бит и `signed_a121.pem` 256 бит Edwards);
-  - сценарии с парольной защитой ключей и PFX (round-trip).
+  - сценарии с парольной защитой ключей, `key protect/unprotect`, PFX (открытые и зашифрованные сертификаты), несколько получателей CMS, цепочка Root → Intermediate → Leaf при `cms verify --ca ... --cert ...` и `--content-out` (round-trip).
 
 ## Чего пока нет
 
@@ -62,9 +62,9 @@
 
 ```powershell
 cargo build --release        # бинарник: target\release\gostcp.exe
-cargo test                   # 38 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
-cargo test --release         # все 40 тестов, ~1.3 с
-pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 38 кросс-проверок с КриптоПро
+cargo test                   # 40 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
+cargo test --release         # все 42 теста, ~1.7 с
+pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 44 кросс-проверки с КриптоПро
 ```
 
 Для скрипта нужен установленный КриптоПро CSP (`csptest.exe`, путь по умолчанию
@@ -99,6 +99,9 @@ gostcp cms decrypt doc.pdf.enc --key key-enc.pem --password "мой пароль
 gostcp pfx export --key key-enc.pem --password "мой пароль" --cert cert.pem -o bundle.pfx
 gostcp pfx info bundle.pfx --password "мой пароль"
 gostcp pfx extract bundle.pfx --password "мой пароль" --key-out key-out.pem --cert-out cert-out.pem
+gostcp pfx export --key key-enc.pem --password "мой пароль" --cert cert.pem --encrypt-certs -o bundle-enc.pfx  # сертификаты тоже под паролем
+gostcp key protect key.pem --password "мой пароль" -o key-enc2.pem     # зашифровать существующий ключ
+gostcp key unprotect key-enc2.pem --password "мой пароль" -o key.pem   # снять защиту
 
 # 6. Хеши
 gostcp hash doc.pdf
@@ -124,7 +127,9 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
 Флаги:
 
 - `cms sign`: `--detached`, `--pem`, `--no-certs`, `--no-attrs`, `--no-signing-time`, `--no-signing-cert`, `--cades-strict`, `--signing-time <unix>`.
-- `cms verify`: `--detached <file>`, `--ca <cert>` (можно несколько), `--cert <cert>`, `--ignore-expiry`, `--quiet`.
+- `cms verify`: `--detached <file>`, `--ca <cert>` (можно несколько), `--cert <cert>` (доп. сертификаты: подписант и промежуточные CA), `--content-out <file>`, `--ignore-expiry`, `--quiet`.
+- `cms encrypt`: `--recipient <cert>` можно повторять (несколько получателей).
+- `pfx export`: `--encrypt-certs` — шифровать и сертификаты (`EncryptedData` + PBES2).
 - `cms encrypt/decrypt`: `--pem`, `--recipient`, `--key`, `-o`.
 - `cert self-signed/issue/csr`: `--der` — вывести DER вместо PEM.
 - `keygen`/`pfx export`: `--iterations N` (PBKDF2, по умолчанию 100 000).
@@ -215,7 +220,7 @@ src/
   pem.rs                PEM
   main.rs               CLI (clap)
 scripts/
-  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (38 проверок)
+  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (44 проверки)
 ```
 
 ## Дорожная карта

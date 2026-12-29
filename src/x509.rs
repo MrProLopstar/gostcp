@@ -649,6 +649,53 @@ pub fn create_self_signed(
     build_certificate(&spec)
 }
 
+/// Verify that `cert` chains to a trusted CA. Intermediates may be supplied
+/// via `intermediates` (e.g. from CMS `--cert` or a PFX bundle). A trusted
+/// certificate is accepted either as the direct issuer of the current
+/// certificate or when it is the self-signed root at the end of the chain.
+pub fn verify_chain(
+    cert: &Certificate,
+    trusted: &[Certificate],
+    intermediates: &[Certificate],
+) -> Result<(), String> {
+    let mut current = cert.clone();
+    for _ in 0..8 {
+        // Directly issued by a trusted CA?
+        for ca in trusted {
+            if current.issuer.raw == ca.subject.raw && current.verify_issued_by(ca).is_ok() {
+                return Ok(());
+            }
+        }
+        // Is current itself a trusted (self-signed) root?
+        if trusted.iter().any(|ca| ca.raw == current.raw) {
+            current
+                .verify_issued_by(&current)
+                .map_err(|_| "trusted certificate has an invalid self-signature".to_string())?;
+            return Ok(());
+        }
+        // Walk up through an intermediate provided by the caller.
+        if let Some(next) = intermediates.iter().find(|c| {
+            c.raw != current.raw
+                && c.subject.raw == current.issuer.raw
+                && current.verify_issued_by(c).is_ok()
+        }) {
+            current = next.clone();
+            continue;
+        }
+        if current.issuer.raw == current.subject.raw {
+            return Err(format!(
+                "certificate is not trusted: root '{}' is not in --ca",
+                current.subject.to_string_ldap()
+            ));
+        }
+        return Err(format!(
+            "certificate is not issued by any --ca certificate, directly or via an intermediate passed with --cert (issuer: '{}')",
+            current.issuer.to_string_ldap()
+        ));
+    }
+    Err("certificate chain is too long".into())
+}
+
 /// Create a PKCS#10 certification request (CSR) signed by the key.
 pub fn create_csr(key: &PrivateKey, dn: &str) -> Result<Vec<u8>, String> {
     let name = Name::from_string(dn)?;
@@ -676,3 +723,49 @@ pub fn load_cert(data: &[u8]) -> Result<Certificate, String> {
 }
 
 
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    fn make_ca(key: &PrivateKey, dn: &str) -> Vec<u8> {
+        create_self_signed(key, dn, 30, true).unwrap()
+    }
+
+    fn make_issued(ca: &Certificate, ca_key: &PrivateKey, subject_key: &PrivateKey, dn: &str) -> Vec<u8> {
+        let name = Name::from_string(dn).unwrap();
+        let now = der::now_unix();
+        let spec = CertSpec {
+            subject: &name,
+            subject_key: &subject_key.public_key(),
+            issuer: &ca.subject,
+            issuer_key: ca_key,
+            issuer_ski: ca.ski.as_deref(),
+            serial: vec![1, 2, 3],
+            not_before: now - 60,
+            not_after: now + 3600,
+            is_ca: true,
+            key_usage: KU_KEY_CERT_SIGN,
+        };
+        build_certificate(&spec).unwrap()
+    }
+
+    #[test]
+    fn three_level_chain_with_intermediate() {
+        let root_key = PrivateKey::generate(Curve::P256A).unwrap();
+        let root = Certificate::from_der(&make_ca(&root_key, "CN=Root, O=Test, C=RU")).unwrap();
+        let inter_key = PrivateKey::generate(Curve::P256A).unwrap();
+        let inter = Certificate::from_der(&make_issued(&root, &root_key, &inter_key, "CN=Intermediate, O=Test, C=RU")).unwrap();
+        let leaf_key = PrivateKey::generate(Curve::P256A).unwrap();
+        let leaf = Certificate::from_der(&make_issued(&inter, &inter_key, &leaf_key, "CN=Leaf, O=Test, C=RU")).unwrap();
+
+        // Direct verification leaf -> root fails without the intermediate.
+        assert!(verify_chain(&leaf, std::slice::from_ref(&root), &[]).is_err());
+        // With the intermediate passed via the "extra certs" list it succeeds.
+        verify_chain(&leaf, std::slice::from_ref(&root), std::slice::from_ref(&inter)).unwrap();
+        // Wrong root fails.
+        let other_key = PrivateKey::generate(Curve::P512A).unwrap();
+        let other_root = Certificate::from_der(&make_ca(&other_key, "CN=Other Root, O=Test, C=RU")).unwrap();
+        assert!(verify_chain(&leaf, &[other_root], std::slice::from_ref(&inter)).is_err());
+    }
+}

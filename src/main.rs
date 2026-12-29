@@ -58,6 +58,9 @@ enum Commands {
     },
     /// Print the public key of a PKCS#8 private key
     Pubkey { key: PathBuf },
+    /// Protect or unprotect a PKCS#8 private key with a password
+    #[command(subcommand)]
+    Key(KeyCmd),
     /// Work with X.509 certificates
     #[command(subcommand)]
     Cert(CertCmd),
@@ -225,9 +228,35 @@ enum CmsCmd {
         /// Do not fail if the certificate is outside its validity period
         #[arg(long)]
         ignore_expiry: bool,
+        /// Save the signed content (embedded or detached) to this file
+        #[arg(long)]
+        content_out: Option<PathBuf>,
         /// Print only "OK" (for scripts)
         #[arg(short, long)]
         quiet: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Encrypt a PKCS#8 private key with a password (PBES2/Kuznyechik/PBKDF2)
+    Protect {
+        key: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// PBKDF2 iteration count
+        #[arg(long, default_value_t = DEFAULT_PBKDF2_ITERATIONS)]
+        iterations: u32,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Remove password protection from an encrypted PKCS#8 private key
+    Unprotect {
+        key: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
     },
 }
 
@@ -263,6 +292,9 @@ enum PfxCmd {
         /// PBKDF2 iteration count
         #[arg(long, default_value_t = DEFAULT_PBKDF2_ITERATIONS)]
         iterations: u32,
+        /// Encrypt the certificate bag(s) too (PBES2), as in RFC 9548 A.3
+        #[arg(long)]
+        encrypt_certs: bool,
         #[arg(short, long)]
         force: bool,
     },
@@ -371,9 +403,40 @@ fn run(cli: Cli) -> Result<(), String> {
             print_pubkey_xy(&pk);
             Ok(())
         }
+        Commands::Key(cmd) => run_key(cmd, pw),
         Commands::Cert(cmd) => run_cert(cmd, pw),
         Commands::Cms(cmd) => run_cms(cmd, pw),
         Commands::Pfx(cmd) => run_pfx(cmd, pw),
+    }
+}
+
+fn run_key(cmd: KeyCmd, password: Option<&str>) -> Result<(), String> {
+    match cmd {
+        KeyCmd::Protect {
+            key,
+            out,
+            iterations,
+            force,
+        } => {
+            let pw = password.ok_or("key protect needs a password: provide --password or GOSTCP_PASSWORD")?;
+            let key_obj = load_key(&key, password)?;
+            let text = pkcs8::key_to_pem_protected(&key_obj, Some(pw), iterations)?;
+            write(&out, text.as_bytes(), force)?;
+            println!("Protected key saved: {}", out.display());
+            println!(
+                "Protection: PBES2, Kuznyechik CTR-ACPKM-OMAC, PBKDF2-HMAC-Streebog-512 ({} iterations)",
+                iterations
+            );
+            Ok(())
+        }
+        KeyCmd::Unprotect { key, out, force } => {
+            let key_obj = load_key(&key, password)?;
+            let text = pkcs8::key_to_pem(&key_obj);
+            write(&out, text.as_bytes(), force)?;
+            println!("Unprotected key saved: {}", out.display());
+            println!("Warning: the output file is NOT encrypted; protect it with file permissions");
+            Ok(())
+        }
     }
 }
 
@@ -691,6 +754,7 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             ca,
             cert,
             ignore_expiry,
+            content_out,
             quiet,
         } => {
             let cms_data = pem::der_or_pem(&read(&signature)?)?;
@@ -698,6 +762,13 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                 Some(p) => Some(read(p)?),
                 None => None,
             };
+            if let Some(p) = &content_out {
+                let content = cms::extract_content(&cms_data, detached_data.as_deref())?;
+                write(p, &content, true)?;
+                if !quiet {
+                    println!("Content saved: {} ({} bytes)", p.display(), content.len());
+                }
+            }
             let mut extra_certs = Vec::new();
             for p in &cert {
                 extra_certs.push(load_cert(p)?);
@@ -716,7 +787,7 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                 } else {
                     Some(&ca_certs)
                 } {
-                    verify_chain(signer_cert, ca_list)?;
+                    x509::verify_chain(signer_cert, ca_list, &extra_certs)?;
                 }
                 if !ignore_expiry && !signer_cert.is_valid_at(now) {
                     return Err(format!(
@@ -849,6 +920,7 @@ fn run_pfx(cmd: PfxCmd, password: Option<&str>) -> Result<(), String> {
             cert,
             out,
             iterations,
+            encrypt_certs,
             force,
         } => {
             let pw = password.ok_or("PFX export needs a password: provide --password or GOSTCP_PASSWORD")?;
@@ -860,7 +932,7 @@ fn run_pfx(cmd: PfxCmd, password: Option<&str>) -> Result<(), String> {
             for p in &cert {
                 certs.push(load_cert_der_any(p)?);
             }
-            let pfx = pkcs12::create_pfx(key_obj.as_ref(), &certs, pw, iterations)?;
+            let pfx = pkcs12::create_pfx_opts(key_obj.as_ref(), &certs, pw, iterations, encrypt_certs)?;
             write(&out, &pfx, force)?;
             println!("PFX created: {}", out.display());
             println!(
@@ -872,42 +944,13 @@ fn run_pfx(cmd: PfxCmd, password: Option<&str>) -> Result<(), String> {
                 "Protection: PBES2, Kuznyechik CTR-ACPKM-OMAC, PBKDF2-HMAC-Streebog-512 ({} iterations), HMAC-Streebog-512 MAC",
                 iterations
             );
+            println!(
+                "Certificates: {}",
+                if encrypt_certs { "encrypted (PBES2, EncryptedData)" } else { "unencrypted (Data)" }
+            );
             Ok(())
         }
     }
-}
-
-/// Check that `cert` chains to one of `trusted` CAs (one intermediate allowed, or direct).
-fn verify_chain(cert: &Certificate, trusted: &[Certificate]) -> Result<(), String> {
-    let current = cert.clone();
-    for _depth in 0..8 {
-        // Is current directly issued by a trusted CA?
-        for ca in trusted {
-            if current.issuer.raw == ca.subject.raw && current.verify_issued_by(ca).is_ok() {
-                return Ok(());
-            }
-        }
-        // Is current itself a trusted self-signed CA?
-        if trusted.iter().any(|ca| ca.raw == current.raw) {
-            current
-                .verify_issued_by(&current)
-                .map_err(|_| "trusted certificate has an invalid self-signature".to_string())?;
-            return Ok(());
-        }
-        // Otherwise, if current is self-signed, the chain ends untrusted.
-        if current.issuer.raw == current.subject.raw {
-            return Err(format!(
-                "signer certificate is not trusted: root '{}' is not in --ca",
-                current.subject.to_string_ldap()
-            ));
-        }
-        // We have no intermediate store to walk; fail clearly.
-        return Err(format!(
-            "signer certificate is not issued by any --ca certificate (issuer: '{}')",
-            current.issuer.to_string_ldap()
-        ));
-    }
-    Err("certificate chain is too long".into())
 }
 
 #[allow(dead_code)]

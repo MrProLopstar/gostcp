@@ -5,6 +5,9 @@
 //! wire-compatible with CryptoPro CSP.
 
 pub mod cades;
+pub mod cpcontainer;
+pub mod cpstore;
+pub mod pcsc;
 pub mod cms;
 pub mod crl;
 pub mod cryptopro_keybag;

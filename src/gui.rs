@@ -22,6 +22,7 @@ mod win {
     use std::path::Path;
     use std::ptr::null_mut;
 
+    use crate::cpstore::{self, StoreEntry};
     use crate::pkcs11::{self, Module, ModuleInfo, SlotInfo, TokenCertificate};
 
     type HWND = *mut c_void;
@@ -219,10 +220,34 @@ mod win {
         fn GetDeviceCaps(hdc: HDC, index: INT) -> INT;
     }
 
+    #[repr(C)]
+    struct BROWSEINFOW {
+        hwnd_owner: HWND,
+        pidl_root: *const c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: UINT,
+        lpfn: *const c_void,
+        l_param: LPARAM,
+        i_image: INT,
+    }
+
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(ofn: *mut OPENFILENAMEW) -> BOOL;
         fn GetSaveFileNameW(ofn: *mut OPENFILENAMEW) -> BOOL;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHBrowseForFolderW(bi: *mut BROWSEINFOW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, path: *mut u16) -> BOOL;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: DWORD) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
     }
 
     // Styles / messages / notifications
@@ -252,6 +277,7 @@ mod win {
     const WM_COMMAND: UINT = 0x0111;
     const WM_CTLCOLOREDIT: UINT = 0x0133;
     const WM_CTLCOLORLISTBOX: UINT = 0x0134;
+    const WM_CTLCOLORBTN: UINT = 0x0135;
     const WM_SETFONT: UINT = 0x0030;
 
     const BS_OWNERDRAW: DWORD = 0xB;
@@ -305,6 +331,16 @@ mod win {
 
     const ID_TAB_GENERAL: usize = 301;
     const ID_TAB_OPS: usize = 302;
+    const ID_TAB_CP: usize = 303;
+
+    const ID_CP_SOURCE: usize = 501;
+    const ID_CP_REFRESH: usize = 502;
+    const ID_CP_FOLDER: usize = 503;
+    const ID_CP_LIST: usize = 504;
+    const ID_CP_EXPORT: usize = 505;
+    const ID_CP_SIGN: usize = 506;
+    const ID_CP_PIN: usize = 507;
+    const ID_CP_DETACHED: usize = 508;
 
     const ID_PIN_OLD: usize = 401;
     const ID_PIN_NEW: usize = 402;
@@ -396,6 +432,15 @@ mod win {
         None
     }
 
+    fn cert_short_name(cert: &crate::x509::Certificate) -> String {
+        cert.subject
+            .attrs
+            .iter()
+            .find(|(oid, _)| oid == "2.5.4.3")
+            .map(|(_, v)| format!("CN={}", v))
+            .unwrap_or_else(|| cert.subject.to_string_ldap())
+    }
+
     fn mechanisms_text(slot: &SlotInfo) -> String {
         if slot.mechanisms.is_empty() {
             return "Модуль не сообщил список механизмов для этого токена".into();
@@ -414,6 +459,7 @@ mod win {
     enum Tab {
         General,
         Operations,
+        CryptoPro,
     }
 
     #[derive(Clone, Copy)]
@@ -498,8 +544,16 @@ mod win {
         btn_export: HWND,
         tab_general: HWND,
         tab_ops: HWND,
+        tab_cp: HWND,
+        cp_source: HWND,
+        cp_pin_edit: HWND,
+        cp_list: HWND,
+        btn_cp_export: HWND,
+        btn_cp_sign: HWND,
+        cp_detached: HWND,
         general: Vec<HWND>,
         ops: Vec<HWND>,
+        cp: Vec<HWND>,
         tabs: Vec<HWND>,
         modal: Vec<HWND>,
         buttons: Vec<HWND>,
@@ -518,6 +572,12 @@ mod win {
         selected_cert: Option<usize>,
         certs_loaded: bool,
         module_path: String,
+        cp_entries: Vec<StoreEntry>,
+        cp_selected: Option<usize>,
+        cp_source: usize,
+        cp_custom_dirs: Vec<std::path::PathBuf>,
+        cp_loaded: Option<cpstore::Carrier>,
+        cp_detached: bool,
         status: Option<(MsgKind, String)>,
         pin_status: Option<(MsgKind, String)>,
         pin_dialog_status: Option<(MsgKind, String)>,
@@ -585,6 +645,12 @@ mod win {
                 selected_cert: None,
                 certs_loaded: false,
                 module_path: String::new(),
+                cp_entries: Vec::new(),
+                cp_selected: None,
+                cp_source: 0,
+                cp_custom_dirs: Vec::new(),
+                cp_loaded: None,
+                cp_detached: false,
                 status: None,
                 pin_status: None,
                 pin_dialog_status: None,
@@ -602,8 +668,16 @@ mod win {
                     btn_export: null_mut(),
                     tab_general: null_mut(),
                     tab_ops: null_mut(),
+                    tab_cp: null_mut(),
+                    cp_source: null_mut(),
+                    cp_pin_edit: null_mut(),
+                    cp_list: null_mut(),
+                    btn_cp_export: null_mut(),
+                    btn_cp_sign: null_mut(),
+                    cp_detached: null_mut(),
                     general: Vec::new(),
                     ops: Vec::new(),
+                    cp: Vec::new(),
                     tabs: Vec::new(),
                     modal: Vec::new(),
                     buttons: Vec::new(),
@@ -699,7 +773,23 @@ mod win {
                 ID_TAB_OPS,
                 self.fonts.ui,
             );
-            self.controls.tabs = vec![self.controls.tab_general, self.controls.tab_ops];
+            self.controls.tab_cp = self.ctrl(
+                "BUTTON",
+                "КриптоПро",
+                btn_style,
+                0,
+                248,
+                44,
+                150,
+                28,
+                ID_TAB_CP,
+                self.fonts.ui,
+            );
+            self.controls.tabs = vec![
+                self.controls.tab_general,
+                self.controls.tab_ops,
+                self.controls.tab_cp,
+            ];
             self.controls.buttons.extend(self.controls.tabs.clone());
 
             // General tab
@@ -915,6 +1005,127 @@ mod win {
                 change,
             ]);
 
+            // CryptoPro containers tab
+            self.controls.cp_source = self.ctrl(
+                "COMBOBOX",
+                "",
+                CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+                edge,
+                96,
+                124,
+                140,
+                140,
+                ID_CP_SOURCE,
+                self.fonts.ui,
+            );
+            add_combo_item(self.controls.cp_source, "Диск");
+            add_combo_item(self.controls.cp_source, "Реестр");
+            add_combo_item(self.controls.cp_source, "Токен");
+            SendMessageW(self.controls.cp_source, CB_SETCURSEL, 0, 0);
+            let cp_refresh = self.ctrl(
+                "BUTTON",
+                "Обновить",
+                btn_style,
+                0,
+                244,
+                122,
+                96,
+                28,
+                ID_CP_REFRESH,
+                self.fonts.ui,
+            );
+            let cp_folder = self.ctrl(
+                "BUTTON",
+                "Папка…",
+                btn_style,
+                0,
+                348,
+                122,
+                92,
+                28,
+                ID_CP_FOLDER,
+                self.fonts.ui,
+            );
+            self.controls.cp_pin_edit = self.ctrl(
+                "EDIT",
+                "",
+                edit_style | ES_PASSWORD,
+                edge,
+                528,
+                124,
+                100,
+                24,
+                ID_CP_PIN,
+                self.fonts.ui,
+            );
+            self.controls.cp_list = self.ctrl(
+                "LISTBOX",
+                "",
+                LBS_NOTIFY | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
+                edge,
+                28,
+                204,
+                684,
+                124,
+                ID_CP_LIST,
+                self.fonts.ui,
+            );
+            self.controls.btn_cp_export = self.ctrl(
+                "BUTTON",
+                "Экспортировать сертификат…",
+                btn_style,
+                0,
+                28,
+                528,
+                222,
+                28,
+                ID_CP_EXPORT,
+                self.fonts.ui,
+            );
+            self.controls.btn_cp_sign = self.ctrl(
+                "BUTTON",
+                "Подписать документ…",
+                btn_style,
+                0,
+                258,
+                528,
+                190,
+                28,
+                ID_CP_SIGN,
+                self.fonts.ui,
+            );
+            self.controls.cp_detached = self.ctrl(
+                "BUTTON",
+                "Отсоединённая подпись",
+                btn_style,
+                0,
+                462,
+                528,
+                240,
+                28,
+                ID_CP_DETACHED,
+                self.fonts.ui,
+            );
+            self.controls.cp = vec![
+                self.controls.cp_source,
+                cp_refresh,
+                cp_folder,
+                self.controls.cp_pin_edit,
+                self.controls.cp_list,
+                self.controls.btn_cp_export,
+                self.controls.btn_cp_sign,
+                self.controls.cp_detached,
+            ];
+            self.controls.buttons.extend([
+                cp_refresh,
+                cp_folder,
+                self.controls.btn_cp_export,
+                self.controls.btn_cp_sign,
+                self.controls.cp_detached,
+            ]);
+            EnableWindow(self.controls.btn_cp_export, 0);
+            EnableWindow(self.controls.btn_cp_sign, 0);
+
             // Modal PIN-change controls
             self.controls.pin_old_edit = self.ctrl(
                 "EDIT",
@@ -991,6 +1202,7 @@ mod win {
         unsafe fn update_visibility(&self) {
             let show_general = !self.modal_pin && self.tab == Tab::General;
             let show_ops = !self.modal_pin && self.tab == Tab::Operations;
+            let show_cp = !self.modal_pin && self.tab == Tab::CryptoPro;
             for &h in &self.controls.general {
                 let visible = if h == self.controls.token_combo {
                     show_general && !self.token_slot_ids.is_empty()
@@ -1001,6 +1213,14 @@ mod win {
             }
             for &h in &self.controls.ops {
                 ShowWindow(h, if show_ops { SW_SHOW } else { SW_HIDE });
+            }
+            for &h in &self.controls.cp {
+                let visible = if h == self.controls.cp_pin_edit {
+                    show_cp && self.cp_source == 2
+                } else {
+                    show_cp
+                };
+                ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
             }
             for &h in &self.controls.tabs {
                 ShowWindow(h, if self.modal_pin { SW_HIDE } else { SW_SHOW });
@@ -1025,6 +1245,69 @@ mod win {
             let snap = self.snapshot.as_ref()?;
             let id = self.selected_slot?;
             snap.slots.iter().find(|s| s.id == id).cloned()
+        }
+
+        fn cp_current(&self) -> Option<&StoreEntry> {
+            self.cp_selected.and_then(|i| self.cp_entries.get(i))
+        }
+
+        unsafe fn cp_refresh(&mut self) {
+            let carrier = match self.cp_source {
+                0 => cpstore::Carrier::Disk,
+                1 => cpstore::Carrier::Registry,
+                _ => cpstore::Carrier::Token,
+            };
+            let pin = get_text(self.controls.cp_pin_edit);
+            let pin_opt = if pin.is_empty() {
+                None
+            } else {
+                Some(pin.as_str())
+            };
+            let res = cpstore::scan_carrier(carrier, &self.cp_custom_dirs, pin_opt);
+            SendMessageW(self.controls.cp_list, LB_RESETCONTENT, 0, 0);
+            self.cp_entries.clear();
+            self.cp_selected = None;
+            EnableWindow(self.controls.btn_cp_export, 0);
+            EnableWindow(self.controls.btn_cp_sign, 0);
+            self.cp_loaded = Some(carrier);
+            match res {
+                Ok(entries) => {
+                    let n = entries.len();
+                    for e in &entries {
+                        let subject = e
+                            .info
+                            .certificate
+                            .as_ref()
+                            .map(cert_short_name)
+                            .unwrap_or_else(|| "нет сертификата".to_string());
+                        let line = format!("{}  —  {}", e.info.name, subject);
+                        add_list_item(self.controls.cp_list, &line);
+                    }
+                    self.cp_entries = entries;
+                    if n > 0 {
+                        SendMessageW(self.controls.cp_list, LB_SETCURSEL, 0, 0);
+                        self.cp_selected = Some(0);
+                        let has_cert = self.cp_entries[0].info.certificate.is_some();
+                        EnableWindow(self.controls.btn_cp_export, if has_cert { 1 } else { 0 });
+                        EnableWindow(self.controls.btn_cp_sign, if has_cert { 1 } else { 0 });
+                    }
+                    if carrier == cpstore::Carrier::Disk
+                        && n == 0
+                        && self.cp_custom_dirs.is_empty()
+                    {
+                        self.set_status(
+                            MsgKind::Info,
+                            "Диск: контейнеры не найдены; нажмите «Папка…» и укажите папку с контейнерами",
+                        );
+                    } else {
+                        self.set_status(
+                            MsgKind::Ok,
+                            format!("{}: найдено контейнеров: {}", carrier.label(), n),
+                        );
+                    }
+                }
+                Err(e) => self.set_status(MsgKind::Err, e),
+            }
         }
 
         unsafe fn reload_module(&mut self) {
@@ -1238,8 +1521,16 @@ mod win {
         PinCancel,
         TabGeneral,
         TabOps,
+        TabCp,
         ComboSel,
         CertSel,
+        CpRefresh,
+        CpFolder,
+        CpSourceChange,
+        CpListSel,
+        CpExport,
+        CpSign,
+        CpToggleDetached,
     }
 
     fn command_action(id: usize, code: u16) -> Option<Action> {
@@ -1257,6 +1548,12 @@ mod win {
                 ID_PIN_CANCEL => Some(Action::PinCancel),
                 ID_TAB_GENERAL => Some(Action::TabGeneral),
                 ID_TAB_OPS => Some(Action::TabOps),
+                ID_TAB_CP => Some(Action::TabCp),
+                ID_CP_REFRESH => Some(Action::CpRefresh),
+                ID_CP_FOLDER => Some(Action::CpFolder),
+                ID_CP_EXPORT => Some(Action::CpExport),
+                ID_CP_SIGN => Some(Action::CpSign),
+                ID_CP_DETACHED => Some(Action::CpToggleDetached),
                 _ => None,
             };
         }
@@ -1264,6 +1561,8 @@ mod win {
             return match id {
                 ID_TOKEN_COMBO => Some(Action::ComboSel),
                 ID_CERT_LIST => Some(Action::CertSel),
+                ID_CP_SOURCE => Some(Action::CpSourceChange),
+                ID_CP_LIST => Some(Action::CpListSel),
                 _ => None,
             };
         }
@@ -1306,6 +1605,21 @@ mod win {
             Action::TabOps => {
                 take_state(|st| {
                     st.tab = Tab::Operations;
+                    st.update_visibility();
+                    st.invalidate();
+                });
+            }
+            Action::TabCp => {
+                take_state(|st| {
+                    st.tab = Tab::CryptoPro;
+                    let carrier = match st.cp_source {
+                        0 => cpstore::Carrier::Disk,
+                        1 => cpstore::Carrier::Registry,
+                        _ => cpstore::Carrier::Token,
+                    };
+                    if st.cp_loaded != Some(carrier) {
+                        st.cp_refresh();
+                    }
                     st.update_visibility();
                     st.invalidate();
                 });
@@ -1504,6 +1818,215 @@ mod win {
                     set_text(st.controls.pin_new_edit, "");
                     set_text(st.controls.pin_new2_edit, "");
                     st.update_visibility();
+                    st.invalidate();
+                });
+            }
+            Action::CpSourceChange => {
+                take_state(|st| {
+                    let sel = SendMessageW(st.controls.cp_source, CB_GETCURSEL, 0, 0);
+                    if sel >= 0 {
+                        st.cp_source = sel as usize;
+                    }
+                    st.cp_refresh();
+                    st.update_visibility();
+                    st.invalidate();
+                });
+            }
+            Action::CpRefresh => {
+                take_state(|st| {
+                    st.cp_refresh();
+                    st.update_visibility();
+                    st.invalidate();
+                });
+            }
+            Action::CpFolder => {
+                if let Some(path) = pick_folder_dialog(hwnd, "Выберите папку с контейнерами КриптоПро") {
+                    take_state(|st| {
+                        let pb = std::path::PathBuf::from(&path);
+                        if !st.cp_custom_dirs.contains(&pb) {
+                            st.cp_custom_dirs.push(pb);
+                        }
+                        st.cp_source = 0;
+                        SendMessageW(st.controls.cp_source, CB_SETCURSEL, 0, 0);
+                        st.cp_refresh();
+                        st.update_visibility();
+                        st.invalidate();
+                    });
+                }
+            }
+            Action::CpListSel => {
+                take_state(|st| {
+                    let sel = SendMessageW(st.controls.cp_list, LB_GETCURSEL, 0, 0);
+                    if sel >= 0 && (sel as usize) < st.cp_entries.len() {
+                        st.cp_selected = Some(sel as usize);
+                    } else {
+                        st.cp_selected = None;
+                    }
+                    let has_cert = st
+                        .cp_current()
+                        .map(|e| e.info.certificate.is_some())
+                        .unwrap_or(false);
+                    EnableWindow(st.controls.btn_cp_export, if has_cert { 1 } else { 0 });
+                    EnableWindow(st.controls.btn_cp_sign, if has_cert { 1 } else { 0 });
+                    st.invalidate();
+                });
+            }
+            Action::CpExport => {
+                let entry = take_state(|st| st.cp_current().cloned()).flatten();
+                let Some(entry) = entry else {
+                    take_state(|st| {
+                        st.set_status(MsgKind::Err, "Выберите контейнер в списке");
+                        st.invalidate();
+                    });
+                    return;
+                };
+                let Some(der) = entry.info.cert_der.clone() else {
+                    take_state(|st| {
+                        st.set_status(MsgKind::Err, "В контейнере нет сертификата X.509");
+                        st.invalidate();
+                    });
+                    return;
+                };
+                let stem: String = entry
+                    .info
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .take(48)
+                    .collect();
+                let default_name = format!("{}.pem", if stem.is_empty() { "cert" } else { &stem });
+                let Some(path) = save_file_dialog(
+                    hwnd,
+                    "Сохранить сертификат",
+                    &[("Сертификат PEM", "*.pem"), ("Сертификат DER", "*.der")],
+                    &default_name,
+                    "pem",
+                ) else {
+                    return;
+                };
+                let is_der = path.to_ascii_lowercase().ends_with(".der");
+                let bytes = if is_der {
+                    der
+                } else {
+                    crate::pem::encode("CERTIFICATE", &der).into_bytes()
+                };
+                let res = std::fs::write(&path, &bytes);
+                take_state(|st| {
+                    match res {
+                        Ok(()) => st.set_status(
+                            MsgKind::Ok,
+                            format!("Сертификат сохранён: {}", path),
+                        ),
+                        Err(e) => st.set_status(
+                            MsgKind::Err,
+                            format!("Не удалось сохранить {}: {}", path, e),
+                        ),
+                    }
+                    st.invalidate();
+                });
+            }
+            Action::CpToggleDetached => {
+                take_state(|st| {
+                    st.cp_detached = !st.cp_detached;
+                    st.invalidate();
+                });
+            }
+            Action::CpSign => {
+                let picked = take_state(|st| st.cp_current().cloned().map(|e| (e, st.cp_detached)))
+                    .flatten();
+                let Some((entry, detached)) = picked else {
+                    take_state(|st| {
+                        st.set_status(MsgKind::Err, "Выберите контейнер в списке");
+                        st.invalidate();
+                    });
+                    return;
+                };
+                if let Some(err) = &entry.key_error {
+                    take_state(|st| {
+                        st.set_status(
+                            MsgKind::Err,
+                            format!("Ключ контейнера недоступен: {} (введите PIN и нажмите «Обновить»)", err),
+                        );
+                        st.invalidate();
+                    });
+                    return;
+                }
+                if entry.raw.masks.is_empty() || entry.raw.primary.is_empty() {
+                    take_state(|st| {
+                        st.set_status(MsgKind::Err, "Ключевые файлы контейнера не прочитаны");
+                        st.invalidate();
+                    });
+                    return;
+                }
+                if entry.info.certificate.is_none() {
+                    take_state(|st| {
+                        st.set_status(MsgKind::Err, "В контейнере нет сертификата для подписи");
+                        st.invalidate();
+                    });
+                    return;
+                }
+                let Some(input) = open_file_dialog(
+                    hwnd,
+                    "Выберите документ для подписи",
+                    &[("Все файлы", "*.*")],
+                ) else {
+                    return;
+                };
+                let fname = Path::new(&input)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".to_string());
+                let default_out = format!("{}.sig", fname);
+                let Some(output) = save_file_dialog(
+                    hwnd,
+                    "Сохранить подпись",
+                    &[("Подпись CMS", "*.sig"), ("Все файлы", "*.*")],
+                    &default_out,
+                    "sig",
+                ) else {
+                    return;
+                };
+                let result = (|| -> Result<(String, String), String> {
+                    let info = entry.raw.info()?;
+                    let cert = info
+                        .certificate
+                        .clone()
+                        .ok_or_else(|| "в контейнере нет сертификата".to_string())?;
+                    let key = entry.raw.decrypt_private_key("")?;
+                    if cert.public_key != key.public_key() {
+                        return Err("открытый ключ контейнера не совпадает с сертификатом".into());
+                    }
+                    let data = std::fs::read(&input)
+                        .map_err(|e| format!("Не удалось прочитать {}: {}", input, e))?;
+                    let opts = crate::cms::SignOptions {
+                        detached,
+                        include_cert: true,
+                        no_attrs: false,
+                        include_signing_time: true,
+                        include_signing_cert_v2: true,
+                        cades_strict: false,
+                        signing_time: None,
+                    };
+                    let sig = crate::cms::sign(&key, &cert, &data, &opts)?;
+                    std::fs::write(&output, &sig)
+                        .map_err(|e| format!("Не удалось сохранить {}: {}", output, e))?;
+                    Ok((cert.subject.to_string_ldap(), format!(
+                        "Подпись создана: {} ({})",
+                        output,
+                        if detached { "отсоединённая" } else { "вложенная" }
+                    )))
+                })();
+                take_state(|st| {
+                    match result {
+                        Ok((_subject, msg)) => st.set_status(MsgKind::Ok, msg),
+                        Err(e) => st.set_status(MsgKind::Err, e),
+                    }
                     st.invalidate();
                 });
             }
@@ -1902,6 +2425,98 @@ mod win {
         }
     }
 
+    unsafe fn paint_cp(hdc: HDC, st: &AppState) {
+        paint_group(hdc, st, 14, 86, 712, 76, "Контейнеры КриптоПро");
+        text_draw(
+            hdc,
+            st,
+            "Источник:",
+            28,
+            127,
+            64,
+            20,
+            st.fonts.ui,
+            C_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        if st.cp_source == 2 {
+            text_draw(
+                hdc,
+                st,
+                "PIN токена:",
+                446,
+                127,
+                78,
+                20,
+                st.fonts.ui,
+                C_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        paint_group(hdc, st, 14, 170, 712, 436, "Контейнер и сертификат");
+        if let Some(e) = st.cp_current() {
+            let mut lines = Vec::new();
+            lines.push(format!("Контейнер: {}", e.info.name));
+            lines.push(format!("Источник: {}", e.location));
+            if let Some(cert) = &e.info.certificate {
+                lines.push(format!("Субъект: {}", cert.subject.to_string_ldap()));
+                lines.push(format!("Издатель: {}", cert.issuer.to_string_ldap()));
+                lines.push(format!(
+                    "Серийный номер: {}    Кривая: {}",
+                    cert.serial_hex(),
+                    cert.public_key.curve.short_name()
+                ));
+            } else {
+                lines.push("Сертификат: отсутствует в header.key".into());
+            }
+            let key_line = if let Some(err) = &e.key_error {
+                format!("Ключ: недоступен — {}", err)
+            } else if e.raw.masks.is_empty() || e.raw.primary.is_empty() {
+                "Ключ: не прочитан".to_string()
+            } else {
+                "Ключ: готов к подписи".to_string()
+            };
+            lines.push(key_line);
+            let text = lines.join("\r\n");
+            text_draw(
+                hdc,
+                st,
+                &text,
+                28,
+                340,
+                684,
+                170,
+                st.fonts.small,
+                C_TEXT,
+                DT_LEFT | DT_WORDBREAK,
+            );
+        } else {
+            let msg = match st.cp_source {
+                0 => {
+                    if st.cp_custom_dirs.is_empty() {
+                        "Контейнеры не найдены. Нажмите «Папка…» и укажите папку с контейнерами КриптоПро (или «Обновить»)."
+                    } else {
+                        "В выбранных папках контейнеры не найдены. Нажмите «Папка…», чтобы добавить ещё одну папку."
+                    }
+                }
+                1 => "Контейнеры в реестре не найдены (HKLM\\SOFTWARE\\WOW6432Node\\Crypto Pro\\Settings\\Users\\<SID>\\Keys).",
+                _ => "Контейнеры на токене не найдены. Подключите токен и нажмите «Обновить».",
+            };
+            text_draw(
+                hdc,
+                st,
+                msg,
+                28,
+                204,
+                684,
+                70,
+                st.fonts.ui,
+                C_MUTED,
+                DT_LEFT | DT_WORDBREAK,
+            );
+        }
+    }
+
     unsafe fn paint_modal(hdc: HDC, st: &AppState) {
         paint_group(hdc, st, 160, 150, 420, 300, "Смена PIN");
         text_draw(
@@ -1979,7 +2594,7 @@ mod win {
             text_draw(
                 hdc,
                 st,
-                "Работа с токеном PKCS#11",
+                "Работа с токенами и контейнерами",
                 20,
                 10,
                 520,
@@ -2004,6 +2619,7 @@ mod win {
             match st.tab {
                 Tab::General => paint_general(hdc, st),
                 Tab::Operations => paint_operations(hdc, st),
+                Tab::CryptoPro => paint_cp(hdc, st),
             }
         }
 
@@ -2047,10 +2663,13 @@ mod win {
         let id = dis.ctl_id as usize;
         let disabled = dis.item_state & ODS_DISABLED != 0;
         let pressed = dis.item_state & ODS_SELECTED != 0;
-        let is_tab = id == ID_TAB_GENERAL || id == ID_TAB_OPS;
+        let is_tab = id == ID_TAB_GENERAL || id == ID_TAB_OPS || id == ID_TAB_CP;
         let selected_tab = (id == ID_TAB_GENERAL && st.tab == Tab::General)
-            || (id == ID_TAB_OPS && st.tab == Tab::Operations);
-        let (fill, border, text_color) = if is_tab && selected_tab {
+            || (id == ID_TAB_OPS && st.tab == Tab::Operations)
+            || (id == ID_TAB_CP && st.tab == Tab::CryptoPro);
+        let is_toggle = id == ID_CP_DETACHED;
+        let toggle_on = is_toggle && st.cp_detached;
+        let (fill, border, text_color) = if (is_tab && selected_tab) || toggle_on {
             (C_SEL_BG, C_BLUE, C_BLUE_DARK)
         } else if disabled {
             (rgb(245, 246, 248), rgb(220, 224, 230), rgb(160, 166, 175))
@@ -2160,6 +2779,32 @@ mod win {
         file_dialog(hwnd, title, pairs, None, None, false)
     }
 
+    unsafe fn pick_folder_dialog(hwnd: HWND, title: &str) -> Option<String> {
+        let wt = wide(title);
+        let mut display = vec![0u16; 260];
+        let mut bi = BROWSEINFOW {
+            hwnd_owner: hwnd,
+            pidl_root: std::ptr::null(),
+            psz_display_name: display.as_mut_ptr(),
+            lpsz_title: wt.as_ptr(),
+            ul_flags: 0x0001 | 0x0010 | 0x0040, // RETURNONLYFSDIRS | EDITBOX | NEWDIALOGSTYLE
+            lpfn: std::ptr::null(),
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = SHBrowseForFolderW(&mut bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+        CoTaskMemFree(pidl);
+        if ok == 0 {
+            return None;
+        }
+        Some(from_wide(&buf))
+    }
+
     unsafe fn save_file_dialog(
         hwnd: HWND,
         title: &str,
@@ -2226,7 +2871,7 @@ mod win {
                 });
                 0
             }
-            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
                 let hdc = wparam as HDC;
                 SetBkColor(hdc, C_WHITE);
                 SetTextColor(hdc, C_TEXT);
@@ -2246,6 +2891,7 @@ mod win {
 
     pub fn run(initial_module: Option<String>) -> Result<(), String> {
         unsafe {
+            let _ = CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED for shell dialogs
             SetProcessDPIAware();
             let hdc = GetDC(null_mut());
             let dpi_raw = GetDeviceCaps(hdc, 88);
@@ -2308,7 +2954,7 @@ mod win {
             if RegisterClassExW(&wc) == 0 {
                 return Err("GUI: RegisterClassExW failed".into());
             }
-            let title = wide("gostcp — работа с токеном PKCS#11");
+            let title = wide("gostcp — работа с токенами и контейнерами");
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut rect = RECT {
                 left: 0,

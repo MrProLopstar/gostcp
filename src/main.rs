@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use gostcp::cades;
 use gostcp::cms::{self, SignOptions};
+use gostcp::cpstore;
 use gostcp::crl;
 use gostcp::der;
 use gostcp::gost::hash::HashAlg;
@@ -91,6 +92,9 @@ enum Commands {
     /// Work with PKCS#11 tokens/HSMs (Rutoken, JaCarta, etc.)
     #[command(subcommand)]
     Pkcs11(Pkcs11Cmd),
+    /// Work with CryptoPro CSP key containers (disk, registry, token)
+    #[command(subcommand)]
+    Cpstore(CpstoreCmd),
     /// Open the graphical interface for working with a PKCS#11 token
     Ui {
         /// Initial path to the PKCS#11 module (DLL/SO/dylib)
@@ -876,6 +880,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Tsp(cmd) => run_tsp(cmd, pw),
         Commands::Tls(cmd) => run_tls(cmd, pw),
         Commands::Pkcs11(cmd) => run_pkcs11(cmd),
+        Commands::Cpstore(cmd) => run_cpstore(cmd),
         Commands::Ui { module } => gostcp::gui::run(module.map(|p| p.display().to_string())),
     }
 }
@@ -2789,6 +2794,193 @@ fn run_tls(cmd: TlsCmd, password: Option<&str>) -> Result<(), String> {
                     }
                 }
             }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum CpstoreCmd {
+    /// List CryptoPro containers on disk, in the registry and on tokens
+    List {
+        /// Additional folder(s) to scan for disk containers
+        #[arg(long = "dir")]
+        dirs: Vec<PathBuf>,
+        /// Scan only disk containers (default `%LOCALAPPDATA%\Crypto Pro` plus --dir)
+        #[arg(long)]
+        disk: bool,
+        /// Scan only registry containers
+        #[arg(long)]
+        registry: bool,
+        /// Scan only token containers (PC/SC)
+        #[arg(long)]
+        token: bool,
+        /// Token PIN (used only if token file ACL requires it; never guessed)
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    /// Export the certificate embedded in a CryptoPro container
+    ExportCert {
+        /// Container ID from `gostcp cpstore list`
+        #[arg(long)]
+        id: String,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Write raw DER instead of PEM
+        #[arg(long)]
+        der: bool,
+        /// Token PIN (used only if required by the token)
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Sign a file with the key from a CryptoPro container (CAdES-BES)
+    Sign {
+        /// Container ID from `gostcp cpstore list`
+        #[arg(long)]
+        id: String,
+        file: PathBuf,
+        #[arg(short, long, default_value = "signature.p7s")]
+        out: PathBuf,
+        /// Detached signature (content is not embedded)
+        #[arg(long)]
+        detached: bool,
+        /// Write PEM ("CMS") instead of DER
+        #[arg(long)]
+        pem: bool,
+        /// Token PIN (used only if required by the token)
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+fn run_cpstore(cmd: CpstoreCmd) -> Result<(), String> {
+    match cmd {
+        CpstoreCmd::List {
+            dirs,
+            disk,
+            registry,
+            token,
+            pin,
+        } => {
+            let explicit = disk || registry || token || !dirs.is_empty();
+            let do_disk = disk || !dirs.is_empty() || !explicit;
+            let do_reg = registry || !explicit;
+            let do_tok = token || !explicit;
+            let mut entries = Vec::new();
+            if do_disk {
+                let mut roots = cpstore::default_disk_roots();
+                roots.extend(dirs.iter().cloned());
+                entries.extend(cpstore::scan_disk(&roots));
+            }
+            if do_reg {
+                entries.extend(cpstore::scan_registry());
+            }
+            if do_tok {
+                match cpstore::scan_tokens(pin.as_deref()) {
+                    Ok(v) => entries.extend(v),
+                    Err(e) => eprintln!("Токен: {}", e),
+                }
+            }
+            if entries.is_empty() {
+                println!("Контейнеры CryptoPro не найдены");
+                return Ok(());
+            }
+            println!("Контейнеры CryptoPro: {}", entries.len());
+            for e in &entries {
+                println!();
+                println!("[{}] {}", e.carrier.label(), e.info.name);
+                println!("  Источник : {}", e.location);
+                println!("  ID       : {}", e.id);
+                if let Some(cert) = &e.info.certificate {
+                    println!("  Субъект  : {}", cert.subject.to_string_ldap());
+                    println!("  Издатель : {}", cert.issuer.to_string_ldap());
+                    println!(
+                        "  Серийный : {}   Кривая: {}",
+                        cert.serial_hex(),
+                        cert.public_key.curve.short_name()
+                    );
+                } else {
+                    println!("  Сертификат: нет в header.key");
+                }
+                if let Some(err) = &e.key_error {
+                    println!("  Ключ     : недоступен ({})", err);
+                }
+            }
+            Ok(())
+        }
+        CpstoreCmd::ExportCert {
+            id,
+            out,
+            der,
+            pin,
+            force,
+        } => {
+            let raw = cpstore::load_by_id(&id, pin.as_deref())?;
+            let info = raw.info()?;
+            let cert = info
+                .certificate
+                .ok_or_else(|| "в контейнере нет сертификата X.509".to_string())?;
+            let cert_der = info.cert_der.unwrap_or_else(|| cert.raw.clone());
+            let bytes = if der {
+                cert_der
+            } else {
+                pem::encode("CERTIFICATE", &cert_der).into_bytes()
+            };
+            write(&out, &bytes, force)?;
+            println!("Контейнер : {}", info.name);
+            println!("Субъект   : {}", cert.subject.to_string_ldap());
+            println!("Сохранено : {}", out.display());
+            Ok(())
+        }
+        CpstoreCmd::Sign {
+            id,
+            file,
+            out,
+            detached,
+            pem,
+            pin,
+            force,
+        } => {
+            let raw = cpstore::load_by_id(&id, pin.as_deref())?;
+            let info = raw.info()?;
+            let cert = info
+                .certificate
+                .clone()
+                .ok_or_else(|| "в контейнере нет сертификата X.509".to_string())?;
+            let key = raw.decrypt_private_key("")?;
+            if cert.public_key != key.public_key() {
+                return Err("открытый ключ контейнера не совпадает с сертификатом".into());
+            }
+            let data = read(&file)?;
+            let opts = SignOptions {
+                detached,
+                include_cert: true,
+                no_attrs: false,
+                include_signing_time: true,
+                include_signing_cert_v2: true,
+                cades_strict: false,
+                signing_time: None,
+            };
+            let cms_data = cms::sign(&key, &cert, &data, &opts)?;
+            let bytes = if pem {
+                pem::encode("CMS", &cms_data).into_bytes()
+            } else {
+                cms_data
+            };
+            write(&out, &bytes, force)?;
+            println!("Подписан  : {}", file.display());
+            println!("Контейнер : {}", info.name);
+            println!("Субъект   : {}", cert.subject.to_string_ldap());
+            println!(
+                "Формат    : CAdES-BES ({}), {}",
+                curve_name(key.curve),
+                if detached { "detached" } else { "attached" }
+            );
+            println!("Выход     : {}", out.display());
             Ok(())
         }
     }

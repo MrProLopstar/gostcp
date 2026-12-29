@@ -10,7 +10,7 @@ TLS 1.2 с ГОСТ-шифрами (RFC 9189), работа с токенами/
 нативный графический интерфейс для токена (Win32/GDI, написан с нуля).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.21.1 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + CAdES-X Type 1/2 + CAdES-A + TLS 1.2 ГОСТ (RFC 9189, все три cipher suite) + PKCS#11 + GUI токена + отдельный `gostcp-ui.exe` без консоли (Win32/GDI, статический CRT, иконка и манифест, упаковка в zip) + все наборы параметров 256/512, фиксированный constant-time ECC-бэкенд)**. Лицензия: **MIT**.
+Статус: **v0.22.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + CAdES-X Type 1/2 + CAdES-A + TLS 1.2 ГОСТ (RFC 9189, все три cipher suite) + PKCS#11 + контейнеры КриптоПро CSP (диск/реестр/токен, своя реализация без DLL КриптоПро) + GUI токена и контейнеров + отдельный `gostcp-ui.exe` без консоли (Win32/GDI, статический CRT, иконка и манифест, упаковка в zip) + все наборы параметров 256/512, фиксированный constant-time ECC-бэкенд)**. Лицензия: **MIT**.
 
 ---
 
@@ -38,6 +38,7 @@ TLS 1.2 с ГОСТ-шифрами (RFC 9189), работа с токенами/
 | Constant-time ECC-бэкенд: фиксированная ширина 8×64 бит, Montgomery-арифметика поля и порядка q, безветвевые формулы Якоби, равномерная лестница с фиксированным числом итераций (256/512), обращение по Ферма | `gostcp::gost::curve`, все операции с ключами, подписями, VKO, CMS, CRL, OCSP, TSP |
 | TLS 1.2 с ГОСТ-шифрами (RFC 9189): `TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC` (`0xC100`), `..._MAGMA_CTR_OMAC` (`0xC101`) и `..._28147_CNT_IMIT` (`0xC102`); TLSTREE, KEG/KEG_28147 (VKO + KDF_TREE / Streebog-512 / CPDivers), KExp15/KImp15 и KExp28147/KImp28147, Streebog-256 PRF, EMS (RFC 7627), `Finished` (32/12 байт), клиентская аутентификация (`CertificateRequest`/`CertificateVerify`), записи CTR-ACPKM + OMAC и ГОСТ 28147-89 CNT + imitovstavka с key meshing; клиент и echo-сервер | `gostcp tls client`, `gostcp tls server` |
 | PKCS#11 (Cryptoki) через динамическую загрузку библиотеки (`rtpkcs11ecp`, `jcPKCS11-2`, `isbc_pkcs11_main` и др.): слоты/токены/механизмы, чтение и экспорт сертификатов (`CKO_CERTIFICATE`, `CKA_VALUE`), установка сертификата на токен (`C_CreateObject`), смена PIN (`C_SetPIN`), подпись приватным ключом на токене по `CKA_ID`/`CKA_LABEL` механизмами `CKM_GOSTR3410`, `CKM_GOSTR3410_512`, `CKM_GOSTR3410_WITH_GOSTR3411_2012_256/512`; загрузчик модулей написан с нуля (`LoadLibraryW`/`GetProcAddress`, `dlopen`/`dlsym`) | `gostcp pkcs11 slots`, `pkcs11 certs`, `pkcs11 sign`, `gostcp ui --module <dll>` |
+| Контейнеры КриптоПро CSP (своя реализация, без DLL КриптоПро): классические 6-файловые контейнеры на диске, в реестре Windows (`HKLM\SOFTWARE\WOW6432Node\Crypto Pro\Settings\Users\<SID>\Keys`) и на токене Рутокен Lite (PC/SC APDU через системный `winscard`); разбор `header.key` (сертификат X.509, параметры, `primaryFP`), CPKDF на Стрибоге-256, расшифровка ключа ГОСТ 28147-89 (param-Z), снятие маски по модулю q, проверка ключа по `primaryFP` и сертификату; список контейнеров, экспорт сертификата (PEM/DER), подпись CAdES-BES | `gostcp cpstore list`, `cpstore export-cert`, `cpstore sign`; вкладка «КриптоПро» в `gostcp-ui.exe` |
 | Графический интерфейс токена (Windows, Win32/GDI с нуля, без сторонних GUI-библиотек): вкладка «Общие» — модуль PKCS#11, токен (название, производитель, модель, серийный номер, флаги, PIN-длина, механизмы); вкладка «Операции» — проверка токена, сертификаты в контейнере с просмотром и экспортом (PEM/DER), установка сертификата X.509 на токен, проверка и смена PIN; отдельный исполняемый файл `gostcp-ui.exe` без консольного окна (запуск двойным кликом, `--module` или перетаскиванием DLL на exe) | `gostcp ui [--module <dll>]`, `gostcp-ui.exe [--module <dll>]` |
 
 ### Проверено эталонными векторами и реальным КриптоПро CSP
@@ -67,6 +68,7 @@ TLS 1.2 с ГОСТ-шифрами (RFC 9189), работа с токенами/
   - CAdES-X Long/LT: `cms add-validation` с цепочкой CA и OCSP/CRL → `cms verify --ca root` без `--cert`/`--ocsp` строит цепочку и проверяет отзыв по встроенным данным; добавлены `complete-certificate-references` и `complete-revocation-references` (2 cert refs, 3 CrlOcspRef); отказ при отозванном по встроенному OCSP; КриптоПро проверяет подпись с добавленными unsigned-атрибутами;
   - CAdES-X Type 1/2 и CAdES-A: `cms add-validation --cades-x-type1`/`--cades-x-type2`/`--cades-a` с локальным TSA → `cms verify` проверяет imprint и подпись каждой метки (включая цепочку из двух архивных меток «2 archive timestamp(s)» и отсоединённую подпись с `--detached`); КриптоПро (`-sfsign -verify`) принимает подписи с CAdES-X/CAdES-A-атрибутами.
 - **RFC 9189 (TLS 1.2 с ГОСТ-шифрами)**: TLSTREE (A.1.1, Магма и Кузнечик), защита записей CTR_OMAC (A.1.2, Магма seq 0 и 4095, Кузнечик seq 0), handshake-векторы CTR_OMAC (A.1.3.1/A.1.3.2: KEG_256/KEG_512, KExp15/KImp15, EMS, PRF, key expansion, `Finished`), а также CNT_IMIT (A.2.1: записи seq 0 и seq 1 с key meshing; A.2.2: KEG_28147, KExp28147/KImp28147, `master secret` без EMS, key expansion, `Finished` 12 байт) — совпадают; локальные handshake-тесты client/server на всех трёх cipher suites (256/512-битные ключи, взаимная аутентификация) и обмен данными проходят.
+- **Контейнеры КриптоПро CSP** (без DLL КриптоПро): на трёх реальных дисковых контейнерах проверены разбор `header.key` (сертификат, кривая, `primaryFP`), расшифровка `primary.key`/`masks.key` с пустым паролем (CPKDF + ГОСТ 28147-89 param-Z + снятие маски) и совпадение полученного открытого ключа с сертификатом; на реальном Рутокен Lite через PC/SC найдены каталоги контейнера, прочитаны `header.key` и `name.key` без PIN (сертификат и имя отображаются), а ключевые файлы корректно требуют PIN (CHV2) без попыток подбора; чтение контейнеров из реестра проверено unit-тестом с временной веткой HKCU и бинарными значениями `header.key`/`name.key`/`masks.key`/`primary.key`; синтетические контейнеры 256/512 бит (включая резервную пару `masks2`/`primary2`) покрыты unit-тестами `cpcontainer`; подпись из дискового контейнера проверена `gostcp cms verify`, экспорт сертификата и подпись — в GUI.
 - **PKCS#11**: загрузка реального модуля `rtpkcs11ecp.dll` (Aktiv Rutoken), `C_GetInfo`, список слотов/токенов (Rutoken lite); полный сценарий `slots → certs (разбор X.509) → login по PIN → поиск ключа → sign`, а также `C_CreateObject` (установка сертификата) и `C_SetPIN` проверены unit-тестом с mock-PKCS#11 модулем (`tests/fixtures/mock_pkcs11.rs`, собирается `rustc --crate-type cdylib`); GUI `gostcp ui` проверен запуском с реальным `rtpkcs11ecp.dll` (загрузка модуля, обе вкладки, состояния «токен найден» и «токен не найден») и с mock-модулем (обе вкладки, просмотр и экспорт сертификата, установка сертификата, проверка и смена PIN).
 
 ## Чего пока нет
@@ -81,14 +83,15 @@ TLS 1.2 с ГОСТ-шифрами (RFC 9189), работа с токенами/
 - TLS: не реализованы TLS 1.3 с ГОСТ (draft), возобновление сессий и session tickets; живой интероп с `csptest -tlss` не проверялся (для сервера КриптоПро нужен ключевой контейнер в хранилище), проверка — по векторам RFC 9189 (включая CNT_IMIT A.2) и собственным client/server;
 - PKCS#11: поддержаны только модули, экспортирующие функции `C_*` напрямую (большинство токенов, включая Рутокен и JaCarta; модули только с `C_GetFunctionList` не загружаются); нет генерации/импорта ключей, подписи сертификатов/CRL/CMS через токен (только сырая подпись), проверки `CKA_GOSTR3410_PARAMS` и работы с атрибутами кроме перечисленных; на физическом токене с PIN подпись, установка сертификата и смена PIN не проверялись (PIN не вводился);
 - GUI `gostcp ui` реализован только для Windows (нативные Win32/GDI-вызовы, без сторонних библиотек); установка сертификата и смена PIN через интерфейс проверены на mock-модуле, на физическом токене — только просмотр сведений о токене (без PIN); вендорские DLL PKCS#11 не поставляются и не копируются — пользователь указывает путь к установленному модулю сам;
+- Контейнеры КриптоПро CSP поддерживаются **только на чтение** (создание, копирование, перезапись, смена пароля и удаление контейнеров/записей реестра не реализованы); поддерживаются классические 6-файловые контейнеры (`header.key`, `masks.key`, `primary.key`, `masks2.key`, `primary2.key`, `name.key`) с ключами ГОСТ Р 34.10-2012 (256/512, CPKDF на Стрибоге-256); пароль контейнера в CLI/GUI не запрашивается (контейнеры должны быть без пароля; в API `decrypt_private_key(password)` пароль поддерживается, но сценарий с защищённым контейнером не проверялся); на токене поддержан PC/SC-доступ к файловой системе Рутокен Lite (ISO 7816, T=1) — другие токены/носители не проверялись; если файлы ключа на токене закрыты ACL (на проверенном Рутокен Lite — CHV2), без PIN доступны только `header.key`/`name.key` (сертификат и экспорт работают), а для подписи нужен PIN (CLI `--pin` или поле «PIN токена» в GUI; пустой PIN никогда не отправляется как VERIFY, при неверном PIN попытки не повторяются); чтение контейнеров реестра реализовано для `HKLM\...\Crypto Pro\Settings\Users\<SID>\Keys` и проверено на тестовой ветке HKCU (реальных контейнеров в реестре на машине разработки не было);
 - Windows CNG/CryptoAPI-провайдер, браузерный плагин.
 
 ## Сборка и тесты
 
 ```powershell
 cargo build --release        # target\release\gostcp.exe (CLI) и target\release\gostcp-ui.exe (GUI без консоли)
-cargo test                   # 70 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
-cargo test --release         # все 72 теста, ~3 с
+cargo test                   # 74 теста в debug (2 теста RFC 9548 помечены ignored из-за скорости)
+cargo test --release         # все 76 тестов, ~4 с
 pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 116 кросс-проверок с КриптоПро
 pwsh -File scripts\package-windows.ps1   # портативный zip: dist\gostcp-<версия>-windows-x64.zip
 ```
@@ -195,7 +198,7 @@ gostcp pkcs11 slots --module "C:\Program Files\Crypto Pro\CSP\rtpkcs11ecp.dll"
 gostcp pkcs11 certs --module rtPKCS11ECP.dll --slot 1 --pin 123456 --out certs
 gostcp pkcs11 sign --module rtPKCS11ECP.dll --slot 1 --pin 123456 --id 0102 --data doc.pdf --mechanism gost256-hash -o doc.sig
 
-# 14. Графический интерфейс для работы с токеном (Windows)
+# 14. Графический интерфейс для работы с токеном и контейнерами (Windows)
 gostcp ui --module "C:\Program Files\Crypto Pro\CSP\rtpkcs11ecp.dll"
 gostcp-ui.exe --module "C:\Program Files\Crypto Pro\CSP\rtpkcs11ecp.dll"   # без консольного окна
 gostcp-ui.exe                                                              # автопоиск установленного PKCS#11-модуля
@@ -204,6 +207,23 @@ gostcp-ui.exe                                                              # а�
 `gostcp-ui.exe` можно запускать двойным кликом: при старте без `--module` он сам ищет установленный
 модуль PKCS#11 (КриптоПро CSP `rtpkcs11ecp.dll`, Рутокен, JaCarta) и сразу загружает его; если модуль
 не найден или лежит в другом месте — путь выбирается кнопкой «Обзор…» либо перетаскиванием DLL на exe.
+
+```powershell
+# 15. Контейнеры КриптоПро CSP (диск, реестр, токен) — своя реализация, без DLL КриптоПро
+gostcp cpstore list --dir "C:\Users\me\Documents\sing"        # дисковые контейнеры в папке
+gostcp cpstore list --registry --token                        # реестр и подключённые токены (PC/SC)
+gostcp cpstore list --dir "C:\Containers" --token             # можно комбинировать источники
+gostcp cpstore export-cert --id "disk:C:\Containers\2560" -o cert.pem
+gostcp cpstore sign --id "disk:C:\Containers\2560" doc.pdf -o doc.sig
+gostcp cpstore sign --id "disk:C:\Containers\2560" doc.pdf -o doc.sig --detached
+gostcp cpstore sign --id "token:1000/1003/0A00" doc.pdf -o doc.sig --pin <PIN>   # если токен требует PIN
+```
+
+В `gostcp-ui.exe` контейнеры КриптоПро доступны на вкладке **«КриптоПро»**: выбор источника
+(Диск / Реестр / Токен), кнопка «Папка…» для произвольной папки с дисковыми контейнерами, список
+контейнеров с сертификатами, кнопки «Экспортировать сертификат…» и «Подписать документ…»
+(вложенная или отсоединённая подпись CAdES-BES), поле «PIN токена» для токенов с PIN-защитой файлов
+ключа. По умолчанию на диске сканируется `%LOCALAPPDATA%\Crypto Pro`.
 
 Пароль можно не указывать в командной строке (чтобы он не попал в историю), а задать переменной
 окружения `GOSTCP_PASSWORD`. Команды, читающие приватный ключ и PFX, используют глобальный
@@ -438,7 +458,10 @@ src/
   tsp.rs                RFC 3161 TSP: запросы, ответы, токены меток времени, TSA
   tls.rs                TLS 1.2 с ГОСТ-шифрами (RFC 9189): handshake, TLSTREE, KEG, записи CTR-ACPKM-OMAC и CNT-IMIT
   pkcs11.rs             PKCS#11: загрузка модуля, слоты/токены/механизмы, сертификаты, подпись ГОСТ
-  gui.rs                графический интерфейс токена на Win32/GDI (Windows, с нуля)
+  cpcontainer.rs        контейнеры КриптоПро: 6 файлов, header.key, CPKDF, ГОСТ 28147-89, снятие маски
+  cpstore.rs            поиск контейнеров: диск, реестр Windows (advapi32), токен (через pcsc.rs)
+  pcsc.rs               PC/SC (winscard.dll): обход файловой системы Рутокен Lite, чтение контейнеров
+  gui.rs                графический интерфейс токена и контейнеров на Win32/GDI (Windows, с нуля)
   bin/gostcp-ui.rs      отдельный GUI-бинарник без консоли (windows_subsystem)
   pem.rs                PEM
   main.rs               CLI (clap)
@@ -478,6 +501,8 @@ scripts/
 - [x] PKCS#11: динамическая загрузка модуля, слоты/токены/механизмы, сертификаты, установка сертификата, смена PIN, подпись ГОСТ R 34.10-2012 (256/512, raw и with-hash)
 - [x] GUI токена `gostcp ui` на Win32/GDI с нуля: «Общие» (модуль/токен/механизмы), «Операции» (проверка, сертификаты, экспорт, установка сертификата, PIN)
 - [x] отдельный `gostcp-ui.exe` без консоли, иконка/манифест/версия в PE-ресурсах, статический CRT и упаковка портативного zip
+- [x] контейнеры КриптоПро CSP без DLL КриптоПро: чтение с диска, из реестра и с токена Рутокен Lite (PC/SC), экспорт сертификата, подпись CAdES-BES, вкладка «КриптоПро» в GUI
+- [ ] контейнеры КриптоПро CSP: создание/копирование/смена пароля/удаление, PIN-защищённые контейнеры на диске (пароль), другие токены помимо Рутокен Lite
 - [ ] TLS 1.3 (ГОСТ)
 
 **M3 — инфраструктура**

@@ -336,6 +336,19 @@ try {
     & $exe cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --content-out content-out.txt --quiet | Out-Null
     Check "CMS verify --content-out extracts the signed content" `
         (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash content-out.txt).Hash))
+
+    Write-Host "`n--- CRL: issue, verify, revocation checks ---"
+    Run-Gost crl issue --ca-cert root.pem --ca-key root.key --crl-number 1 -o root-empty.crl --force
+    Run-Gost crl issue --ca-cert inter.pem --ca-key inter.key --crl-number 1 -o inter-empty.crl --force
+    & $exe crl verify --crl inter-empty.crl --issuer inter.pem | Out-Null
+    Check "crl issue -> crl verify with issuer certificate" ($LASTEXITCODE -eq 0)
+    & $exe cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --crl inter-empty.crl --quiet | Out-Null
+    Check "cms verify with CRL: signer not revoked" ($LASTEXITCODE -eq 0)
+    $leaf2serial = ((& $exe cert info leaf2.pem | Select-String "^Serial") -replace '^Serial\s*:\s*', '').Trim()
+    Run-Gost crl issue --ca-cert inter.pem --ca-key inter.key --revoke $leaf2serial --crl-number 2 -o inter-revoked.crl --force
+    Check "cms verify rejects revoked signer (CRL)" ((Get-GostExitCode cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --crl inter-revoked.crl --quiet) -ne 0)
+    Check "cert verify --crl rejects revoked certificate" ((Get-GostExitCode cert verify --cert leaf2.pem --issuer inter.pem --crl inter-revoked.crl) -ne 0)
+    Check "cms verify rejects a CRL from a different issuer" ((Get-GostExitCode cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --crl root-empty.crl --quiet) -ne 0)
 }
 finally {
     Pop-Location

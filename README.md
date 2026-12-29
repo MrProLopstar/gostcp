@@ -8,7 +8,7 @@
 паролем (PBES2/PBKDF2, RFC 9337) и контейнеры PKCS#12/PFX (RFC 9548 и импорт PFX КриптоПро CSP).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.4.1 (ядро + CMS + PFX + все наборы параметров 256/512)**. Лицензия: **MIT**.
+Статус: **v0.5.0 (ядро + CMS + PFX + CRL + все наборы параметров 256/512)**. Лицензия: **MIT**.
 
 ---
 
@@ -26,6 +26,7 @@
 | Проверка подписи, поиск сертификата подписанта, проверка цепочки до доверенного CA (в т.ч. через промежуточные из `--cert`), извлечение подписанного содержимого (`--content-out`), TC26-профиль (R 1323565.1.023) | `gostcp cms verify` |
 | CMS EnvelopedData (CryptoPro key transport, VKO, key wrap, ГОСТ 28147-89 CFB), один или несколько получателей | `gostcp cms encrypt --recipient A --recipient B`, `gostcp cms decrypt` |
 | PKCS#12/PFX: создание (сертификаты открыто или в `EncryptedData` по `--encrypt-certs`), просмотр, извлечение ключа и сертификатов (RFC 9548: PBES2/Кузнечик/Магма, HMAC-Streebog-512 MAC); чтение PFX КриптоПро CSP (legacy keybag `1.2.840.113549.1.12.1.80` + RC2-40-CBC cert bags) | `gostcp pfx export`, `gostcp pfx info`, `gostcp pfx extract` |
+| CRL (X.509 v2, в т.ч. CRL КриптоПро): разбор, проверка подписи и срока, выпуск CRL мини-CA, проверка отзыва сертификата и подписанта CMS | `gostcp crl info`, `crl verify`, `crl issue`, `cert verify --crl`, `cms verify --crl` |
 
 ### Проверено эталонными векторами и реальным КриптоПро CSP
 
@@ -37,13 +38,15 @@
 - **RFC 7836** (HMAC-Стрибог-256/512, KDF_GOSTR3411_2012_256, KDF_TREE, VKO на 512 paramSetA) — совпадает.
 - **ГОСТ Р 34.12-2015** (Кузнечик/Магма), **RFC 7836 B.11** (ECB + MAC), **RFC 9189 A.2.2** (CryptoPro key wrap) — совпадает.
 - **ГОСТ Р 34.11-94** — совпадает с `csptest -hash -alg GOST94_256`.
-- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **68/68 PASS**:
+- **Реальный CRL УЦ ФНС** (14 058 записей, CRL number 0x0CCE, подпись 2012-256): `gostcp crl info` разбирает, `gostcp crl verify` подтверждает подпись сертификатом УЦ ФНС.
+- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **73/73 PASS**:
   - КриптоПро проверяет наши сертификаты **всех 11 наборов параметров** (256a/256ed/256b/256c/256d/512a/512b/512c, legacy 256a2001/256b2001/256c2001), CA, leaf от нашего CA (`-rc`) и подпись PKCS#10 (`-rc -req`);
   - КриптоПро проверяет наши CMS-подписи: attached/detached 256a, `--cades-strict`, attached/detached 512a, сертификат от CA, plain PKCS#7 `--no-attrs`, а также подписи на **256ed, 256b, 256c, 256d, 512b, 512c, 256a2001, 256b2001, 256c2001** (`-sfsign -verify`);
   - хеши Стрибог-256/512 совпадают с `csptest -hash -alg GOST12_256/512`;
   - **шифрование**: КриптоПро шифрует файл на наши сертификаты **256a, 512a, 256a2001, 256b, 256c, 256d, 256b2001, 256c2001** (`csptest -sfenc -encrypt`), `gostcp cms decrypt` расшифровывает результат; наш конверт EnvelopedData по ASN.1 совпадает с конвертом КриптоПро (для 2001 ключей — VKO на ГОСТ Р 34.11-94 и key wrap с S-box, соответствующим кривой: A/B/C);
   - `gostcp cms verify` проверяет TC26 CMS-примеры из gost-engine (`signed_a111.pem` 512 бит и `signed_a121.pem` 256 бит Edwards);
-  - сценарии с парольной защитой ключей, `key protect/unprotect`, PFX (открытые и зашифрованные сертификаты), несколько получателей CMS, цепочка Root → Intermediate → Leaf при `cms verify --ca ... --cert ...` и `--content-out` (round-trip).
+  - сценарии с парольной защитой ключей, `key protect/unprotect`, PFX (открытые и зашифрованные сертификаты), несколько получателей CMS, цепочка Root → Intermediate → Leaf при `cms verify --ca ... --cert ...` и `--content-out`;
+  - CRL: выпуск, проверка подписи, проверка отзыва в `cms verify --crl` и `cert verify --crl` (включая отказ при отозванном сертификате и при CRL чужого издателя).
 
 ## Чего пока нет
 
@@ -53,7 +56,7 @@
 - **MAC legacy-PFX** (SHA-1 / ГОСТ Р 34.11-94 в `MacData`) при импорте не проверяется — поддерживается только HMAC-Streebog-512 (RFC 9548); целостность ключа КриптоПро подтверждается только разбором PKCS#8 и MAC обёртки CEK не проверяется (как и в gost-engine);
 - шифрование CMS для Edwards-кривых (`256ed`, `512c`): наш конверт формируется и расшифровывается `gostcp`, но кросс-проверка с КриптоПро для них не пройдена (у КриптоПро свой вариант VKO для Edwards-форм);
 - KeyAgreeRecipientInfo / kexp15 (TC26-конверты из gost-engine), Магма-PFX только читается (экспорт PFX использует Кузнечик); параметризованные варианты ГОСТ Р 34.11-94 (тестовый и др.) не добавлены — используется CryptoPro-набор;
-- CRL/OCSP, метки времени (CAdES-T), CAdES-X/LT/A, архивы ASiC, XMLDSig, S/MIME-обвязка;
+- OCSP (проверка отзыва по CRL есть), метки времени (CAdES-T), CAdES-X/LT/A, архивы ASiC, XMLDSig, S/MIME-обвязка;
 - **constant-time** арифметика: сейчас `num-bigint` (не защищено от тайминг-атак);
 - ГОСТ TLS, PKCS#11 (токены), Windows CNG/CryptoAPI-провайдер, браузерный плагин.
 
@@ -61,9 +64,9 @@
 
 ```powershell
 cargo build --release        # бинарник: target\release\gostcp.exe
-cargo test                   # 40 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
-cargo test --release         # все 42 теста, ~1.7 с
-pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 68 кросс-проверок с КриптоПро
+cargo test                   # 42 теста в debug (2 теста RFC 9548 помечены ignored из-за скорости)
+cargo test --release         # все 44 теста, ~2 с
+pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 73 кросс-проверки с КриптоПро
 ```
 
 Для скрипта нужен установленный КриптоПро CSP (`csptest.exe`, путь по умолчанию
@@ -102,7 +105,14 @@ gostcp pfx export --key key-enc.pem --password "мой пароль" --cert cert
 gostcp key protect key.pem --password "мой пароль" -o key-enc2.pem     # зашифровать существующий ключ
 gostcp key unprotect key-enc2.pem --password "мой пароль" -o key.pem   # снять защиту
 
-# 6. Хеши
+# 6. Отзыв сертификатов (CRL)
+gostcp crl info ca.crl
+gostcp crl verify --crl ca.crl --issuer ca.pem
+gostcp cert verify --cert leaf.pem --issuer ca.pem --crl ca.crl
+gostcp cms verify doc.pdf.sig --ca ca.pem --crl ca.crl
+gostcp crl issue --ca-cert ca.pem --ca-key ca.key --revoke 1A2B3C --crl-number 7 -o ca.crl
+
+# 7. Хеши
 gostcp hash doc.pdf
 gostcp hash --512 doc.pdf
 ```
@@ -129,6 +139,8 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
 - `cms verify`: `--detached <file>`, `--ca <cert>` (можно несколько), `--cert <cert>` (доп. сертификаты: подписант и промежуточные CA), `--content-out <file>`, `--ignore-expiry`, `--quiet`.
 - `cms encrypt`: `--recipient <cert>` можно повторять (несколько получателей).
 - `pfx export`: `--encrypt-certs` — шифровать и сертификаты (`EncryptedData` + PBES2).
+- `cms verify`: `--crl <crl>` (можно несколько) — проверять отзыв сертификата подписанта (CRL должен быть выпущен издателем подписанта; при `--ca`/`--cert` ищется подходящий сертификат издателя).
+- `crl issue`: `--revoke <hex>` (можно несколько), `--days`, `--crl-number`, `--der`.
 - `cms encrypt/decrypt`: `--pem`, `--recipient`, `--key`, `-o`.
 - `cert self-signed/issue/csr`: `--der` — вывести DER вместо PEM.
 - `keygen`/`pfx export`: `--iterations N` (PBKDF2, по умолчанию 100 000).
@@ -195,7 +207,7 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
 - пароль, переданный через `--password`, может попасть в историю командной строки — используйте `GOSTCP_PASSWORD`;
 - при импорте legacy-PFX КриптоПро MAC конверта не проверяется (как и в gost-engine), KEK/CEK-обёртка не аутентифицируется по `mac` полю CEK;
 - CMS EnvelopedData не аутентифицирует шифртекст (как и стандартный CMS): изменение контента меняет только расшифрованный текст, целостность даёт подпись;
-- независимый аудит не проводился; CRL/OCSP не поддерживаются.
+- независимый аудит не проводился; OCSP не поддерживается, проверка отзыва по CRL выполняется только при явном указании `--crl`.
 
 Использовать для экспериментов, интеграций, внутренних инструментов. Для высоких требований —
 после замены арифметики на constant-time бэкенд и аудита.
@@ -220,10 +232,11 @@ src/
   pkcs8.rs              PKCS#8 ключи (обычные и зашифрованные паролем)
   pkcs12.rs             PFX: создание/разбор (RFC 9548), импорт PFX КриптоПро
   cryptopro_keybag.rs   декодер проприетарного keybag КриптоПро (OID 1.2.840.113549.1.12.1.80)
+  crl.rs                CRL: разбор, проверка подписи/срока, выпуск
   pem.rs                PEM
   main.rs               CLI (clap)
 scripts/
-  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (68 проверок)
+  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (73 проверки)
 ```
 
 ## Дорожная карта
@@ -237,12 +250,13 @@ scripts/
 - [x] Магма CTR-ACPKM(-OMAC), несколько получателей CMS EnvelopedData
 - [x] ГОСТ Р 34.10-2001 + ГОСТ Р 34.11-94: ключи, сертификаты, CMS-подписи, CMS-шифрование (CryptoPro-A/B/C)
 - [x] Все наборы параметров: 2012 256 paramSetA/B/C/D, 512 paramSetA/B/C; 2001 paramSetA/B/C
+- [x] CRL: разбор и проверка (в т.ч. реальный CRL УЦ ФНС), выпуск CRL, проверка отзыва в `cert verify` и `cms verify`
 - [ ] проверка импорта PFX на реальном файле `certmgr -export -pfx`, проверка экспорта PFX в КриптоПро CSP
-- [ ] KeyAgreeRecipientInfo / kexp15, CMS-шифрование для Edwards-кривых, CAdES-T/X, OCSP/CRL, ГОСТ TLS, PKCS#11
+- [ ] KeyAgreeRecipientInfo / kexp15, CMS-шифрование для Edwards-кривых, CAdES-T/X, OCSP, ГОСТ TLS, PKCS#11
 - [ ] CMS-шифрование для Edwards-кривых (сверка VKO с КриптоПро)
 
 **M3 — инфраструктура**
-CAdES-T (метки времени), CAdES-X/LT, OCSP/CRL, ГОСТ TLS 1.2/1.3, PKCS#11 (Рутокен, JaCarta), ASiC, XMLDSig.
+CAdES-T (метки времени), CAdES-X/LT, OCSP, ГОСТ TLS 1.2/1.3, PKCS#11 (Рутокен, JaCarta), ASiC, XMLDSig.
 
 **M4 — «полноценная замена КриптоПро CSP»**
 Windows CNG/CryptoAPI-провайдер, браузерное расширение для подписи на сайтах, constant-time

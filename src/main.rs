@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use gostcp::cms::{self, SignOptions};
+use gostcp::crl;
 use gostcp::der;
 use gostcp::gost::curve::Curve;
 use gostcp::gost::hash::HashAlg;
@@ -70,6 +71,52 @@ enum Commands {
     /// Work with PKCS#12 (PFX) containers
     #[command(subcommand)]
     Pfx(PfxCmd),
+    /// Work with X.509 certificate revocation lists (CRL)
+    #[command(subcommand)]
+    Crl(CrlCmd),
+}
+
+#[derive(Subcommand)]
+enum CrlCmd {
+    /// Show CRL fields (issuer, dates, number, entry count)
+    Info {
+        file: PathBuf,
+        /// Also print the first N revoked entries
+        #[arg(long)]
+        entries: Option<usize>,
+    },
+    /// Verify CRL signature with the issuer certificate and check its validity period
+    Verify {
+        #[arg(long)]
+        crl: PathBuf,
+        #[arg(long)]
+        issuer: PathBuf,
+        /// Only check the signature, do not fail on expired CRLs
+        #[arg(long)]
+        ignore_expiry: bool,
+    },
+    /// Issue a CRL signed by a CA (mini-CA helper)
+    Issue {
+        #[arg(long)]
+        ca_cert: PathBuf,
+        #[arg(long)]
+        ca_key: PathBuf,
+        /// Serial number(s) to revoke (hex), can be repeated
+        #[arg(long = "revoke")]
+        revoke: Vec<String>,
+        /// CRL validity in days
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+        /// CRL number (optional)
+        #[arg(long)]
+        crl_number: Option<u64>,
+        #[arg(short, long, default_value = "crl.pem")]
+        out: PathBuf,
+        #[arg(long)]
+        der: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -143,7 +190,10 @@ enum CertCmd {
         /// Issuer certificate (omit for self-signed)
         #[arg(long)]
         issuer: Option<PathBuf>,
-        /// Only check the signature, do not fail on expired certificates
+        /// Check revocation against this CRL (must be issued by the issuer)
+        #[arg(long)]
+        crl: Option<PathBuf>,
+        /// Only check the signature, do not fail on expired certificates/CRLs
         #[arg(long)]
         ignore_expiry: bool,
     },
@@ -225,6 +275,9 @@ enum CmsCmd {
         /// Additional certificate(s) to look up the signer certificate
         #[arg(long = "cert")]
         cert: Vec<PathBuf>,
+        /// Check signer certificate revocation against CRL file(s)
+        #[arg(long = "crl")]
+        crl: Vec<PathBuf>,
         /// Do not fail if the certificate is outside its validity period
         #[arg(long)]
         ignore_expiry: bool,
@@ -413,6 +466,154 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Cert(cmd) => run_cert(cmd, pw),
         Commands::Cms(cmd) => run_cms(cmd, pw),
         Commands::Pfx(cmd) => run_pfx(cmd, pw),
+        Commands::Crl(cmd) => run_crl(cmd, pw),
+    }
+}
+
+fn run_crl(cmd: CrlCmd, password: Option<&str>) -> Result<(), String> {
+    match cmd {
+        CrlCmd::Info { file, entries } => {
+            let c = crl::load_crl(&read(&file)?)?;
+            println!("CRL: {}", file.display());
+            println!("Version     : v{}", c.version);
+            println!("Issuer      : {}", c.issuer.to_string_ldap());
+            println!("This update : {}", c.this_update_str);
+            println!(
+                "Next update : {}",
+                c.next_update_str.as_deref().unwrap_or("(not set)")
+            );
+            println!(
+                "CRL number  : {}",
+                c.crl_number_hex().unwrap_or_else(|| "(none)".to_string())
+            );
+            if let Some(aki) = &c.aki {
+                println!("AKI         : {}", hex::encode_upper(aki));
+            }
+            println!("Delta CRL   : {}", c.is_delta);
+            println!("Revoked     : {} entries", c.entries.len());
+            println!(
+                "Signature   : {} ({})",
+                c.signature_alg,
+                sig_alg_name(&c.signature_alg)
+            );
+            if let Some(n) = entries {
+                for e in c.entries.iter().take(n) {
+                    println!(
+                        "  serial={} revoked_at={}{}",
+                        hex::encode_upper(&e.serial),
+                        e.revocation_time_str,
+                        e.reason
+                            .map(|r| format!(" reason={}", r))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            Ok(())
+        }
+        CrlCmd::Verify {
+            crl: crl_file,
+            issuer,
+            ignore_expiry,
+        } => {
+            let c = crl::load_crl(&read(&crl_file)?)?;
+            let issuer_cert = load_cert(&issuer)?;
+            println!("CRL issuer  : {}", c.issuer.to_string_ldap());
+            println!("Issuer cert : {}", issuer_cert.subject.to_string_ldap());
+            c.verify_signature(&issuer_cert)
+                .map_err(|e| format!("CRL signature verification failed: {}", e))?;
+            println!("Signature   : OK");
+            let now = der::now_unix();
+            if c.is_valid_at(now) {
+                println!(
+                    "Validity    : OK ({} .. {})",
+                    c.this_update_str,
+                    c.next_update_str.as_deref().unwrap_or("no nextUpdate")
+                );
+            } else if ignore_expiry {
+                println!(
+                    "Validity    : EXPIRED or not yet valid ({} .. {}), ignored",
+                    c.this_update_str,
+                    c.next_update_str.as_deref().unwrap_or("no nextUpdate")
+                );
+            } else {
+                return Err(format!(
+                    "CRL is outside its validity period ({} .. {})",
+                    c.this_update_str,
+                    c.next_update_str.as_deref().unwrap_or("no nextUpdate")
+                ));
+            }
+            println!("Revoked     : {} entries", c.entries.len());
+            Ok(())
+        }
+        CrlCmd::Issue {
+            ca_cert,
+            ca_key,
+            revoke,
+            days,
+            crl_number,
+            out,
+            der,
+            force,
+        } => {
+            let ca = load_cert(&ca_cert)?;
+            if !ca.is_ca {
+                return Err("issuer certificate is not a CA (basicConstraints CA:FALSE)".into());
+            }
+            let key = load_key(&ca_key, password)?;
+            if ca.public_key != key.public_key() {
+                return Err("CA certificate does not match CA private key".into());
+            }
+            let now = der::now_unix();
+            let mut revoked = Vec::new();
+            for s in &revoke {
+                let clean: String = s
+                    .trim()
+                    .trim_start_matches("0x")
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if clean.is_empty() || clean.len() % 2 != 0 {
+                    return Err(format!(
+                        "invalid serial number '{}' (expected even-length hex)",
+                        s
+                    ));
+                }
+                let serial =
+                    hex::decode(&clean).map_err(|e| format!("invalid serial '{}': {}", s, e))?;
+                revoked.push(crl::CrlRevoked {
+                    serial,
+                    revocation_time: now - 60,
+                    reason: None,
+                });
+            }
+            let crl_der = crl::create_crl(
+                &key,
+                &ca,
+                now - 300,
+                now + days as i64 * 86400,
+                &revoked,
+                crl_number,
+            )?;
+            if der {
+                write(&out, &crl_der, force)?;
+            } else {
+                write(&out, pem::encode("X509 CRL", &crl_der).as_bytes(), force)?;
+            }
+            let c = crl::Crl::from_der(&crl_der)?;
+            println!("CRL created: {}", out.display());
+            println!("Issuer     : {}", c.issuer.to_string_ldap());
+            println!(
+                "CRL number : {}",
+                c.crl_number_hex().unwrap_or_else(|| "-".to_string())
+            );
+            println!("Revoked    : {} entries", c.entries.len());
+            println!(
+                "Valid      : {} .. {}",
+                c.this_update_str,
+                c.next_update_str.as_deref().unwrap_or("-")
+            );
+            Ok(())
+        }
     }
 }
 
@@ -603,6 +804,7 @@ fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
         CertCmd::Verify {
             cert,
             issuer,
+            crl: crl_file,
             ignore_expiry,
         } => {
             let cert = load_cert(&cert)?;
@@ -632,6 +834,29 @@ fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
                     cert.not_before_str, cert.not_after_str
                 );
                 return Err("certificate is outside its validity period".into());
+            }
+            if let Some(crl_path) = &crl_file {
+                let c = crl::load_crl(&read(crl_path)?)?;
+                c.verify_signature(&issuer_cert)
+                    .map_err(|e| format!("CRL verification failed: {}", e))?;
+                if !c.is_valid_at(now) && !ignore_expiry {
+                    return Err("CRL is outside its validity period".into());
+                }
+                if let Some(e) = c.is_revoked(&cert.serial) {
+                    println!(
+                        "Revocation  : REVOKED at {} (reason {:?})",
+                        e.revocation_time_str, e.reason
+                    );
+                    return Err(format!(
+                        "certificate is revoked (revocation date {})",
+                        e.revocation_time_str
+                    ));
+                }
+                println!(
+                    "Revocation  : OK (not in CRL; {} entries, CRL number {})",
+                    c.entries.len(),
+                    c.crl_number_hex().unwrap_or_else(|| "-".to_string())
+                );
             }
             Ok(())
         }
@@ -771,10 +996,15 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             detached,
             ca,
             cert,
+            crl: crl_files,
             ignore_expiry,
             content_out,
             quiet,
         } => {
+            let crl_list: Vec<crl::Crl> = crl_files
+                .iter()
+                .map(|p| crl::load_crl(&read(p)?))
+                .collect::<Result<Vec<_>, _>>()?;
             let cms_data = pem::der_or_pem(&read(&signature)?)?;
             let detached_data = match &detached {
                 Some(p) => Some(read(p)?),
@@ -813,6 +1043,43 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                         signer_cert.not_before_str, signer_cert.not_after_str
                     ));
                 }
+                let mut revocation_checked = false;
+                if !crl_list.is_empty() {
+                    'crl_search: for c in &crl_list {
+                        let candidates = ca_certs
+                            .iter()
+                            .chain(extra_certs.iter())
+                            .chain(std::iter::once(signer_cert));
+                        for cand in candidates {
+                            if c.issuer.raw == cand.subject.raw
+                                && signer_cert.issuer.raw == c.issuer.raw
+                                && c.verify_signature(cand).is_ok()
+                            {
+                                if !ignore_expiry && !c.is_valid_at(now) {
+                                    return Err(format!(
+                                        "CRL is outside its validity period ({} .. {})",
+                                        c.this_update_str,
+                                        c.next_update_str.as_deref().unwrap_or("no nextUpdate")
+                                    ));
+                                }
+                                if let Some(e) = c.is_revoked(&signer_cert.serial) {
+                                    return Err(format!(
+                                        "signer certificate is REVOKED (revocation date {}, reason {:?})",
+                                        e.revocation_time_str, e.reason
+                                    ));
+                                }
+                                revocation_checked = true;
+                                break 'crl_search;
+                            }
+                        }
+                    }
+                    if !revocation_checked {
+                        return Err(format!(
+                            "no valid CRL from the signer certificate issuer ('{}') was provided",
+                            signer_cert.issuer.to_string_ldap()
+                        ));
+                    }
+                }
                 if quiet {
                     println!("OK");
                 } else {
@@ -840,6 +1107,11 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                         println!("Chain     : OK (trusted CA)");
                     } else {
                         println!("Chain     : not checked (no --ca given)");
+                    }
+                    if revocation_checked {
+                        println!("Revocation: OK (not revoked, CRL checked)");
+                    } else {
+                        println!("Revocation: not checked (no --crl given)");
                     }
                 }
             }

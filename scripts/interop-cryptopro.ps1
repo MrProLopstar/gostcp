@@ -218,6 +218,14 @@ try {
     Check "gostcp encrypt -> gostcp decrypt (256-bit)" `
         (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash enc-256.dec).Hash))
 
+    Run-Gost cms encrypt message.txt --recipient cert256.der --recipient cert512.der -o enc-multi.p7m --force
+    & $exe cms decrypt enc-multi.p7m --key key256.pem -o enc-multi-256.dec --force | Out-Null
+    Check "multi-recipient envelope decrypts with recipient 1 (256-bit)" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash enc-multi-256.dec).Hash))
+    & $exe cms decrypt enc-multi.p7m --key key512.pem -o enc-multi-512.dec --force | Out-Null
+    Check "multi-recipient envelope decrypts with recipient 2 (512-bit)" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash enc-multi-512.dec).Hash))
+
     if ($TestCryptoProEncrypt) {
         Write-Host "`n--- CryptoPro encrypts to gostcp certificates; gostcp decrypts ---"
         foreach ($case in @(

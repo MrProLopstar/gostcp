@@ -12,6 +12,8 @@ pub const OID_HMAC_STREEBOG_256: &str = "1.2.643.7.1.1.4.1";
 pub const OID_HMAC_STREEBOG_512: &str = "1.2.643.7.1.1.4.2";
 pub const OID_KUZNYECHIK_CTR_ACPKM: &str = "1.2.643.7.1.1.5.2.1";
 pub const OID_KUZNYECHIK_CTR_ACPKM_OMAC: &str = "1.2.643.7.1.1.5.2.2";
+pub const OID_MAGMA_CTR_ACPKM: &str = "1.2.643.7.1.1.5.1.1";
+pub const OID_MAGMA_CTR_ACPKM_OMAC: &str = "1.2.643.7.1.1.5.1.2";
 pub const OID_PBE_SHA1_RC2_40: &str = "1.2.840.113549.1.12.1.6";
 
 /// Derive a 32-byte key from a UTF-8 password with PBKDF2-HMAC-Streebog-512.
@@ -120,11 +122,6 @@ pub fn decrypt_pbes2(algid: Tlv<'_>, ciphertext: &[u8], password: &str) -> Resul
         return Err("PBES2: bad encryptionScheme".into());
     }
     let enc_oid = der::tlv_oid(ep[0])?;
-    let with_omac = match enc_oid.as_str() {
-        OID_KUZNYECHIK_CTR_ACPKM_OMAC => true,
-        OID_KUZNYECHIK_CTR_ACPKM => false,
-        _ => return Err(format!("PBES2: unsupported cipher {}", enc_oid)),
-    };
     let ep_params = expect(ep[1], 0x30, "Gost3412-15-Encryption-Parameters")?;
     let epf = der::children(ep_params.content)?;
     let ukm_oct = expect(
@@ -132,11 +129,25 @@ pub fn decrypt_pbes2(algid: Tlv<'_>, ciphertext: &[u8], password: &str) -> Resul
         0x04,
         "ukm",
     )?;
-    if ukm_oct.content.len() != 16 {
-        return Err("PBES2: Kuznyechik ukm must be 16 bytes".into());
+    match enc_oid.as_str() {
+        OID_KUZNYECHIK_CTR_ACPKM_OMAC | OID_KUZNYECHIK_CTR_ACPKM => {
+            if ukm_oct.content.len() != 16 {
+                return Err("PBES2: Kuznyechik ukm must be 16 bytes".into());
+            }
+            let ukm: [u8; 16] = ukm_oct.content.try_into().unwrap();
+            let with_omac = enc_oid == OID_KUZNYECHIK_CTR_ACPKM_OMAC;
+            kuznyechik::decrypt(&dk32, &ukm, ciphertext, with_omac)
+        }
+        OID_MAGMA_CTR_ACPKM_OMAC | OID_MAGMA_CTR_ACPKM => {
+            if ukm_oct.content.len() != 12 {
+                return Err("PBES2: Magma ukm must be 12 bytes".into());
+            }
+            let ukm: [u8; 12] = ukm_oct.content.try_into().unwrap();
+            let with_omac = enc_oid == OID_MAGMA_CTR_ACPKM_OMAC;
+            crate::gost::magma::decrypt(&dk32, &ukm, ciphertext, with_omac)
+        }
+        _ => Err(format!("PBES2: unsupported cipher {}", enc_oid)),
     }
-    let ukm: [u8; 16] = ukm_oct.content.try_into().unwrap();
-    kuznyechik::decrypt(&dk32, &ukm, ciphertext, with_omac)
 }
 
 // ---------------------------------------------------------------------------

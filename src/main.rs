@@ -184,12 +184,12 @@ enum CmsCmd {
         #[arg(short, long)]
         force: bool,
     },
-    /// Encrypt a file for a recipient certificate (CMS EnvelopedData)
+    /// Encrypt a file for one or more recipient certificates (CMS EnvelopedData)
     Encrypt {
         file: PathBuf,
-        /// Recipient certificate (PEM or DER)
-        #[arg(long)]
-        recipient: PathBuf,
+        /// Recipient certificate (PEM or DER); repeat for multiple recipients
+        #[arg(long, required = true)]
+        recipient: Vec<PathBuf>,
         #[arg(short, long, default_value = "encrypted.p7m")]
         out: PathBuf,
         /// Write PEM ("CMS") instead of DER
@@ -651,16 +651,21 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             pem,
             force,
         } => {
-            let cert = load_cert(&recipient)?;
+            let mut certs = Vec::new();
+            for p in &recipient {
+                certs.push(load_cert(p)?);
+            }
             let data = read(&file)?;
-            let cms = cms::encrypt(&cert, &data)?;
+            let cms = cms::encrypt_for_recipients(&certs, &data)?;
             if pem {
                 write(&out, pem::encode("CMS", &cms).as_bytes(), force)?;
             } else {
                 write(&out, &cms, force)?;
             }
             println!("Encrypted: {}", file.display());
-            println!("Recipient: {}", cert.subject.to_string_ldap());
+            for cert in &certs {
+                println!("Recipient: {}", cert.subject.to_string_ldap());
+            }
             println!(
                 "Algorithm: CMS EnvelopedData, GOST 28147-89 CFB (CryptoPro-A), CryptoPro key transport"
             );

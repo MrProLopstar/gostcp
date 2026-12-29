@@ -5,6 +5,7 @@ pub mod gost89;
 pub mod hash;
 pub mod hmac;
 pub mod kuznyechik;
+pub mod magma;
 pub mod sign;
 pub mod vko;
 

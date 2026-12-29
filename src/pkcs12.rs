@@ -434,6 +434,61 @@ HgBwADEAMgBGAHIAaQBlAG4AZABsAHkATgBhAG0AZTBeME4wCgYIKoUDBwEBAgME\
 QAkBKw4ihn7pSIYTEhu0bcvTPZjI3WgVxCkUVlOsc80G69EKFEOTnObGJGSKJ51U\
 KkOsXF0a7+VBZf3BcVVQh9UECIVEtO+VpuskAgIIAA==";
 
+    // RFC 9548 Appendix A.3: password-protected key (Magma CTR-ACPKM, no OMAC)
+    // and password-protected certificate (Magma CTR-ACPKM-OMAC), both under PBES2.
+    const RFC9548_A3_PFX_B64: &str = "\
+        MIIFjAIBAzCCBSUGCSqGSIb3DQEHAaCCBRYEggUSMIIFDjCCA0EGCSqGSIb3DQEHBqCCAzIwggMu\
+        AgEAMIIDJwYJKoZIhvcNAQcBMFUGCSqGSIb3DQEFDTBIMCkGCSqGSIb3DQEFDDAcBAgUuSVGsSwG\
+        jQICCAAwDAYIKoUDBwEBBAIFADAbBgkqhQMHAQEFAQIwDgQM9Hk3dagtS48+G/x+gIICwWGPqxxN\
+        +sTrKbruRf9R5Ya9cf5AtO1frqMnf1eULfmZmTg/BdE51QQ+Vbnh3v1kmspr6h2+e4Wli+ndEeCW\
+        G6A6X/G22h/RAHW2YrVmf6cCWxW+YrqzT4h/8RQL/9haunD5LmHPLVsYrEai0OwbgXayDSwARVJQ\
+        LQYqsLNmZK5ViN+fRiS5wszVJ3AtVq8EuPt41aQEKwPy2gmH4S6WmnQRC6W7aoqmIifFPJENJNn5\
+        K2M1J6zNESs6bFtYNKMArNqtvv3rioY6eAaaLy6AV6ljsekmqodHmQjvY4eEioJs0xhpXhZY69PX\
+        T+ZBeHv6MSheBhwXqxAd1DqtPTafMjNK8rqKCap9TtPGvONvo5W9dgwegxRRQzlum8dzV4m1W9Aq\
+        4W7t8/UcxDWRz3k6ijFPlGaA9+8ZMTEORHhBRvM6OY2/VNNxbgxWfGYuPxpSi3YnCZIPmBEe5lU/\
+        Xv7KjzFusGM38F8YR61k4/QNpKI1QUv714YKfaUQznshGGzILv1NGID62pl1+JI3vuawi2mDMrmk\
+        uM9QFU9v/kRP+c2uBHDuOGEUUSNhF08p7+w3vxplatGWXH9fmIsPBdk2f3wkn+rwoqrEuijMI/bC\
+        AylU/M0DMKhAo9j31UYSZdi4fsfRWYDJMq/8FPn96tuo+oCpbqv3NUwpZM/8Li4xqgTHtYw/+fRG\
+        0/P6XadNEiII/TYjenLfVHXjAHOVJsVeCu/t3EsMYHQddNChrFk/Ic2PdIQOyB4/enpW0qrKegSb\
+        yZNuF1WI4zl4mI89L8dTQBUkhy45yQXZlDD8k1ErYdtdEsPtz/4zuSpbnmwCEIRoOuSXtGuJP+tb\
+        cWEXRKM2UBgi3qBjpn7DU18MtsrRM9pDdadl8mT/Vfh9+B8dZBZVxgQu70lMPEGexbUkYHuFCCny\
+        i9J0V92StbIzElxla1VebjCCAcUGCSqGSIb3DQEHAaCCAbYEggGyMIIBrjCCAaoGCyqGSIb3DQEM\
+        CgECoIIBQzCCAT8wVQYJKoZIhvcNAQUNMEgwKQYJKoZIhvcNAQUMMBwECP0EQk0O1twvAgIIADAM\
+        BggqhQMHAQEEAgUAMBsGCSqFAwcBAQUBATAOBAzwxSqgAAAAAAAAAAAEgeUqj9mI3RDfK5hMd0Ee\
+        Yws7foZK/5ANr2wUhP5qnDjAZgn76lExJ+wuvlnS9PChfWVugvdl/9XJgQvvr9Cu4pOh4ICXplch\
+        cy0dGk/MzItHRVC5wK2nTxwQ4kKTkG9xhLFzoD16dhtqX0+/dQg9G8pE5EzCBIYRXLm1Arcz9k7K\
+        VsTJuNMjFrr7EQuuTr80ATSQOtsq50zpFyrpznVPGCrOdIjpymZxNdvw48bZxqTtRVDxCYATOGqz\
+        0pwHClWULHD9LIajLMB2GhBKyQw6ujIlltJs0T+WNdX/AT2FLi1LFSS3+Cj9MVQwIwYJKoZIhvcN\
+        AQkVMRYEFHlVdPnUtuTCAiQoaZhnP/AKFMBNMC0GCSqGSIb3DQEJFDEgHh4AcAAxADIARgByAGkA\
+        ZQBuAGQAbAB5AE4AYQBtAGUwXjBOMAoGCCqFAwcBAQIDBEDp4e22JmXdnvR0xA99yQuzQuJ8pxBe\
+        OpsLm2dZQqt3Fje5zqW1uk/7VOcfV5r2bKm8nsLOs2rPT8hBOoeAZvOIBAjGIUHw6IjG2QICCAA=";
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "2048 PBKDF2 iterations are slow in debug; run cargo test --release")]
+    fn rfc9548_a3_example_magma_pfx() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let pfx = STANDARD.decode(RFC9548_A3_PFX_B64).unwrap();
+        let parsed = parse_pfx(&pfx, "Пароль для PFX").unwrap();
+        assert_eq!(parsed.certs.len(), 1);
+        assert_eq!(parsed.keys.len(), 1);
+        let cert = Certificate::from_der(&parsed.certs[0]).unwrap();
+        assert!(cert
+            .subject
+            .to_string_ldap()
+            .contains("ORIGINATOR: GOST 34.10-12 512-bit"));
+        let key = &parsed.keys[0];
+        assert_eq!(key.curve, Curve::P512A);
+        let be = hex::decode(
+            "F95A5D44C5245F63F2E7DF8E782C1924EADCB8D06C52D91023179786154CBDB1\
+             561B4DF759D69F67EE1FBD5B68800E134BAA12818DA4F3AC75B0E5E6F9256911",
+        )
+        .unwrap();
+        let mut le = key.to_bytes_le();
+        le.reverse();
+        assert_eq!(le, be, "recovered key must match RFC 9548 test key");
+    }
+
     #[test]
     #[cfg_attr(debug_assertions, ignore = "2048 PBKDF2 iterations are slow in debug; run cargo test --release")]
     fn rfc9548_a2_example() {

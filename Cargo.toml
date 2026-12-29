@@ -1,6 +1,6 @@
 [package]
 name = "gostcp"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "MIT"
 description = "Open-source GOST cryptography toolkit: GOST R 34.10-2012, 34.11-2012, 34.12-2015, CMS (CAdES-BES, EnvelopedData), X.509, PKCS#12/PFX. CryptoPro-compatible."
@@ -11,6 +11,7 @@ categories = ["cryptography", "command-line-utilities"]
 clap = { version = "4", features = ["derive", "env"] }
 streebog = "0.11"
 kuznyechik = "0.9"
+magma = "0.10"
 gost94 = "0.11"
 rc2 = "0.9"
 sha1 = "0.11"

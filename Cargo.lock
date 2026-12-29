@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "gostcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "clap",
@@ -201,6 +201,7 @@ dependencies = [
  "gost94",
  "hex",
  "kuznyechik",
+ "magma",
  "num-bigint",
  "num-traits",
  "rc2",
@@ -259,6 +260,15 @@ name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "magma"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84fcdd6a71a6af65297be074d9d26cda7a2e98b86294ee0de0732b00c2063a61"
+dependencies = [
+ "cipher",
+]
 
 [[package]]
 name = "num-bigint"

@@ -546,46 +546,44 @@ fn build_gkt(recipient: &Certificate, key: &[u8; 32], ukm: &[u8; 8]) -> Result<V
 /// the same. (Our decryptor also accepts param Z.)
 const CONTENT_PARAM_OID: &str = OID_GOST28147_CRYPTOPRO_A;
 
-/// Encrypt data for a recipient certificate with random content key/IV/UKM.
-pub fn encrypt(recipient: &Certificate, data: &[u8]) -> Result<Vec<u8>, String> {
+/// Encrypt data for one or more recipient certificates. The content is
+/// encrypted once (GOST 28147-89 CFB, CryptoPro key meshing); every recipient
+/// gets its own ephemeral key, UKM and GOST_KEY_TRANSPORT wrapping the shared
+/// content key.
+pub fn encrypt_for_recipients(recipients: &[Certificate], data: &[u8]) -> Result<Vec<u8>, String> {
+    if recipients.is_empty() {
+        return Err("CMS: at least one recipient is required".into());
+    }
     let mut content_key = [0u8; 32];
     let mut iv = [0u8; 8];
-    let mut ukm = [0u8; 8];
     getrandom::fill(&mut content_key).map_err(|e| e.to_string())?;
     getrandom::fill(&mut iv).map_err(|e| e.to_string())?;
-    getrandom::fill(&mut ukm).map_err(|e| e.to_string())?;
-    encrypt_with(recipient, data, &content_key, &iv, &ukm)
-}
 
-/// Deterministic variant (used by tests and reproducible builds).
-pub fn encrypt_with(
-    recipient: &Certificate,
-    data: &[u8],
-    content_key: &[u8; 32],
-    iv: &[u8; 8],
-    ukm: &[u8; 8],
-) -> Result<Vec<u8>, String> {
     // Content is encrypted with GOST 28147-89 CFB and CryptoPro key meshing.
     let param_oid = CONTENT_PARAM_OID;
     let sbox = sbox_for_param_oid(param_oid).unwrap();
-    let mut cfb = Gost89Cfb::new(sbox, content_key, *iv);
+    let mut cfb = Gost89Cfb::new(sbox, &content_key, iv);
     let ciphertext = cfb.process(data, true);
 
-    let gkt = build_gkt(recipient, content_key, ukm)?;
-
-    // KeyTransRecipientInfo (RecipientInfo CHOICE: ktri is untagged)
-    let ktri = der::seq(&[
-        der::integer_u64(0),
-        der::seq(&[
-            recipient.issuer.raw.clone(),
-            der::integer_pos(&recipient.serial),
-        ]),
-        crate::x509::key_algorithm_identifier(&recipient.public_key),
-        der::octet_string(&gkt),
-    ]);
+    let mut ktris = Vec::with_capacity(recipients.len());
+    for recipient in recipients {
+        let mut ukm = [0u8; 8];
+        getrandom::fill(&mut ukm).map_err(|e| e.to_string())?;
+        let gkt = build_gkt(recipient, &content_key, &ukm)?;
+        // KeyTransRecipientInfo (RecipientInfo CHOICE: ktri is untagged)
+        ktris.push(der::seq(&[
+            der::integer_u64(0),
+            der::seq(&[
+                recipient.issuer.raw.clone(),
+                der::integer_pos(&recipient.serial),
+            ]),
+            crate::x509::key_algorithm_identifier(&recipient.public_key),
+            der::octet_string(&gkt),
+        ]));
+    }
 
     // AlgorithmIdentifier { gost89, GOST_CIPHER_PARAMS { iv, paramSet } }
-    let cipher_params = der::seq(&[der::octet_string(iv), der::oid(param_oid)]);
+    let cipher_params = der::seq(&[der::octet_string(&iv), der::oid(param_oid)]);
     let content_alg = der::seq(&[der::oid(OID_GOST28147_89), cipher_params]);
     let enc_content_info = der::seq(&[
         der::oid(OID_DATA),
@@ -595,13 +593,18 @@ pub fn encrypt_with(
 
     let enveloped = der::seq(&[
         der::integer_u64(0),
-        der::set(&[ktri]),
+        der::set_of(&ktris), // SET OF RecipientInfo, DER-sorted
         enc_content_info,
     ]);
     Ok(der::seq(&[
         der::oid(OID_ENVELOPED_DATA),
         der::ctx(0, true, &enveloped),
     ]))
+}
+
+/// Encrypt data for a single recipient certificate.
+pub fn encrypt(recipient: &Certificate, data: &[u8]) -> Result<Vec<u8>, String> {
+    encrypt_for_recipients(std::slice::from_ref(recipient), data)
 }
 
 fn decrypt_gkt(private_key: &PrivateKey, gkt: &[u8]) -> Result<[u8; 32], String> {
@@ -854,6 +857,18 @@ mod tests {
                 assert_eq!(pt, data, "curve {:?} len {}", curve, len);
             }
         }
+    }
+
+    #[test]
+    fn enveloped_data_multiple_recipients() {
+        let (k1, c1) = setup(Curve::P256A);
+        let (k2, c2) = setup(Curve::P512A);
+        let data = b"message for two recipients";
+        let cms = encrypt_for_recipients(&[c1.clone(), c2.clone()], data).unwrap();
+        assert_eq!(decrypt(&k1, &cms).unwrap(), data);
+        assert_eq!(decrypt(&k2, &cms).unwrap(), data);
+        let other = PrivateKey::generate(Curve::P256A).unwrap();
+        assert!(decrypt(&other, &cms).is_err());
     }
 
     #[test]

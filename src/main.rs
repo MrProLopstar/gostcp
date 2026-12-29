@@ -2816,6 +2816,9 @@ enum CpstoreCmd {
         /// Scan only token containers (PC/SC)
         #[arg(long)]
         token: bool,
+        /// Scan certificates from the Windows "Personal" store (CurrentUser\My)
+        #[arg(long)]
+        windows: bool,
         /// Token PIN (used only if token file ACL requires it; never guessed)
         #[arg(long)]
         pin: Option<String>,
@@ -2865,12 +2868,14 @@ fn run_cpstore(cmd: CpstoreCmd) -> Result<(), String> {
             disk,
             registry,
             token,
+            windows,
             pin,
         } => {
-            let explicit = disk || registry || token || !dirs.is_empty();
+            let explicit = disk || registry || token || windows || !dirs.is_empty();
             let do_disk = disk || !dirs.is_empty() || !explicit;
             let do_reg = registry || !explicit;
             let do_tok = token || !explicit;
+            let do_win = windows;
             let mut entries = Vec::new();
             if do_disk {
                 let mut roots = cpstore::default_disk_roots();
@@ -2884,6 +2889,12 @@ fn run_cpstore(cmd: CpstoreCmd) -> Result<(), String> {
                 match cpstore::scan_tokens(pin.as_deref()) {
                     Ok(v) => entries.extend(v),
                     Err(e) => eprintln!("Токен: {}", e),
+                }
+            }
+            if do_win {
+                match cpstore::scan_windows_certs(&dirs, pin.as_deref()) {
+                    Ok(v) => entries.extend(v),
+                    Err(e) => eprintln!("Windows: {}", e),
                 }
             }
             if entries.is_empty() {
@@ -2921,19 +2932,26 @@ fn run_cpstore(cmd: CpstoreCmd) -> Result<(), String> {
             pin,
             force,
         } => {
-            let raw = cpstore::load_by_id(&id, pin.as_deref())?;
-            let info = raw.info()?;
-            let cert = info
-                .certificate
-                .ok_or_else(|| "в контейнере нет сертификата X.509".to_string())?;
-            let cert_der = info.cert_der.unwrap_or_else(|| cert.raw.clone());
+            let (source_name, cert, cert_der) = if let Some(thumb) = id.strip_prefix("windows:") {
+                let der_bytes = cpstore::windows_cert_der(thumb)?;
+                let cert = Certificate::from_der(&der_bytes)?;
+                ("Windows MY".to_string(), cert, der_bytes)
+            } else {
+                let raw = cpstore::load_by_id(&id, pin.as_deref())?;
+                let info = raw.info()?;
+                let cert = info
+                    .certificate
+                    .ok_or_else(|| "в контейнере нет сертификата X.509".to_string())?;
+                let cert_der = info.cert_der.unwrap_or_else(|| cert.raw.clone());
+                (info.name, cert, cert_der)
+            };
             let bytes = if der {
                 cert_der
             } else {
                 pem::encode("CERTIFICATE", &cert_der).into_bytes()
             };
             write(&out, &bytes, force)?;
-            println!("Контейнер : {}", info.name);
+            println!("Источник  : {}", source_name);
             println!("Субъект   : {}", cert.subject.to_string_ldap());
             println!("Сохранено : {}", out.display());
             Ok(())

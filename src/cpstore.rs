@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cpcontainer::{ContainerInfo, RawContainer};
+use crate::cpcontainer::{ContainerInfo, KeyKind, RawContainer};
 use crate::pcsc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +11,7 @@ pub enum Carrier {
     Disk,
     Registry,
     Token,
+    Windows,
 }
 
 impl Carrier {
@@ -19,6 +20,7 @@ impl Carrier {
             Carrier::Disk => "disk",
             Carrier::Registry => "registry",
             Carrier::Token => "token",
+            Carrier::Windows => "windows",
         }
     }
     pub fn label(self) -> &'static str {
@@ -26,6 +28,7 @@ impl Carrier {
             Carrier::Disk => "Диск",
             Carrier::Registry => "Реестр",
             Carrier::Token => "Токен",
+            Carrier::Windows => "Сертификаты Windows",
         }
     }
 }
@@ -562,6 +565,118 @@ pub fn scan_tokens(pin: Option<&str>) -> Result<Vec<StoreEntry>, String> {
     Ok(reads.into_iter().filter_map(token_entries).collect())
 }
 
+/// Enumerate GOST certificates from the Windows "MY" certificate store and
+/// resolve each one to a container available on disk, in the registry or on a
+/// connected token (matched by the exact certificate DER).
+pub fn scan_windows_certs(
+    custom_disk: &[PathBuf],
+    pin: Option<&str>,
+) -> Result<Vec<StoreEntry>, String> {
+    let certs = crate::wincerts::enum_current_user_my()?;
+    let mut roots = default_disk_roots();
+    roots.extend(custom_disk.iter().cloned());
+    let mut containers = scan_disk(&roots);
+    containers.extend(scan_registry());
+    if let Ok(t) = scan_tokens(pin) {
+        containers.extend(t);
+    }
+    let mut out = Vec::new();
+    for wc in certs {
+        let Ok(cert) = crate::x509::Certificate::from_der(&wc.der) else {
+            continue;
+        };
+        let matched = containers
+            .iter()
+            .find(|e| e.info.cert_der.as_deref() == Some(wc.der.as_slice()));
+        let (info, raw, key_error) = if let Some(m) = matched {
+            (
+                m.info.clone(),
+                m.raw.clone(),
+                m.key_error.clone(),
+            )
+        } else {
+            let name = wc
+                .friendly_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    cert.subject
+                        .attrs
+                        .iter()
+                        .find(|(oid, _)| oid == "2.5.4.3")
+                        .map(|(_, v)| v.clone())
+                })
+                .unwrap_or_else(|| "сертификат".to_string());
+            let reason = match &wc.container {
+                Some(link) => format!("контейнер не найден ({})", link),
+                None => "нет привязки к контейнеру".to_string(),
+            };
+            (
+                ContainerInfo {
+                    name,
+                    cert_der: Some(wc.der.clone()),
+                    certificate: Some(cert.clone()),
+                    curve: Some(cert.public_key.curve),
+                    key_kind: KeyKind::Unknown,
+                    primary_fp: None,
+                },
+                RawContainer::default(),
+                Some(reason),
+            )
+        };
+        let mut location = "Windows MY".to_string();
+        if let Some(link) = &wc.container {
+            location.push_str(": ");
+            location.push_str(link);
+        } else {
+            location.push_str(": без привязки к контейнеру");
+        }
+        if let Some(m) = matched {
+            location.push_str(&format!(
+                "  ->  [{}] {}",
+                m.carrier.label(),
+                m.location
+            ));
+        }
+        out.push(StoreEntry {
+            id: format!("windows:{}", wc.thumbprint),
+            carrier: Carrier::Windows,
+            location,
+            raw,
+            info,
+            key_error,
+        });
+    }
+    // Currently valid certificates first; within the group by expiry descending.
+    out.sort_by(|a, b| {
+        let now = crate::der::now_unix();
+        let va = a
+            .info
+            .certificate
+            .as_ref()
+            .map(|c| c.not_after >= now)
+            .unwrap_or(false);
+        let vb = b
+            .info
+            .certificate
+            .as_ref()
+            .map(|c| c.not_after >= now)
+            .unwrap_or(false);
+        vb.cmp(&va).then_with(|| {
+            let ta = a.info.certificate.as_ref().map(|c| c.not_after).unwrap_or(0);
+            let tb = b.info.certificate.as_ref().map(|c| c.not_after).unwrap_or(0);
+            tb.cmp(&ta)
+        })
+    });
+    Ok(out)
+}
+
+pub fn windows_cert_der(thumbprint: &str) -> Result<Vec<u8>, String> {
+    crate::wincerts::find_by_thumbprint(thumbprint)
+        .map(|c| c.der)
+        .ok_or_else(|| format!("сертификат Windows '{}' не найден", thumbprint))
+}
+
 /// Load a container by the id printed by `cpstore list`.
 pub fn load_by_id(id: &str, pin: Option<&str>) -> Result<RawContainer, String> {
     if let Some(path) = id.strip_prefix("disk:") {
@@ -585,6 +700,28 @@ pub fn load_by_id(id: &str, pin: Option<&str>) -> Result<RawContainer, String> {
             name: read.name,
         });
     }
+    if let Some(thumb) = id.strip_prefix("windows:") {
+        let wc = crate::wincerts::find_by_thumbprint(thumb)
+            .ok_or_else(|| format!("сертификат Windows '{}' не найден", thumb))?;
+        let mut containers = scan_disk(&default_disk_roots());
+        containers.extend(scan_registry());
+        if let Ok(t) = scan_tokens(pin) {
+            containers.extend(t);
+        }
+        if let Some(m) = containers
+            .iter()
+            .find(|e| e.info.cert_der.as_deref() == Some(wc.der.as_slice()))
+        {
+            if let Some(e) = &m.key_error {
+                return Err(e.clone());
+            }
+            return Ok(m.raw.clone());
+        }
+        return Err(match &wc.container {
+            Some(link) => format!("контейнер сертификата не найден ({})", link),
+            None => "у сертификата нет привязанного контейнера".into(),
+        });
+    }
     Err(format!("неизвестный идентификатор контейнера: {}", id))
 }
 
@@ -598,5 +735,6 @@ pub fn scan_carrier(carrier: Carrier, custom_disk: &[PathBuf], pin: Option<&str>
         }
         Carrier::Registry => Ok(scan_registry()),
         Carrier::Token => scan_tokens(pin),
+        Carrier::Windows => scan_windows_certs(custom_disk, pin),
     }
 }

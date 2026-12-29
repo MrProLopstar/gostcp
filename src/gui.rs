@@ -432,6 +432,13 @@ mod win {
         None
     }
 
+    fn cp_signable(e: &StoreEntry) -> bool {
+        e.info.certificate.is_some()
+            && e.key_error.is_none()
+            && !e.raw.masks.is_empty()
+            && !e.raw.primary.is_empty()
+    }
+
     fn cert_short_name(cert: &crate::x509::Certificate) -> String {
         cert.subject
             .attrs
@@ -1023,6 +1030,7 @@ mod win {
             add_combo_item(self.controls.cp_source, "Диск");
             add_combo_item(self.controls.cp_source, "Реестр");
             add_combo_item(self.controls.cp_source, "Токен");
+            add_combo_item(self.controls.cp_source, "Windows");
             SendMessageW(self.controls.cp_source, CB_SETCURSEL, 0, 0);
             let cp_refresh = self.ctrl(
                 "BUTTON",
@@ -1218,7 +1226,7 @@ mod win {
             }
             for &h in &self.controls.cp {
                 let visible = if h == self.controls.cp_pin_edit {
-                    show_cp && self.cp_source == 2
+                    show_cp && (self.cp_source == 2 || self.cp_source == 3)
                 } else {
                     show_cp
                 };
@@ -1258,7 +1266,8 @@ mod win {
             let carrier = match self.cp_source {
                 0 => cpstore::Carrier::Disk,
                 1 => cpstore::Carrier::Registry,
-                _ => cpstore::Carrier::Token,
+                2 => cpstore::Carrier::Token,
+                _ => cpstore::Carrier::Windows,
             };
             let pin = get_text(self.controls.cp_pin_edit);
             let pin_opt = if pin.is_empty() {
@@ -1291,8 +1300,12 @@ mod win {
                         SendMessageW(self.controls.cp_list, LB_SETCURSEL, 0, 0);
                         self.cp_selected = Some(0);
                         let has_cert = self.cp_entries[0].info.certificate.is_some();
+                        let signable = cp_signable(&self.cp_entries[0]);
                         EnableWindow(self.controls.btn_cp_export, if has_cert { 1 } else { 0 });
-                        EnableWindow(self.controls.btn_cp_sign, if has_cert { 1 } else { 0 });
+                        EnableWindow(self.controls.btn_cp_sign, if signable { 1 } else { 0 });
+                    } else {
+                        EnableWindow(self.controls.btn_cp_export, 0);
+                        EnableWindow(self.controls.btn_cp_sign, 0);
                     }
                     if carrier == cpstore::Carrier::Disk
                         && n == 0
@@ -1317,6 +1330,22 @@ mod win {
                                 n
                             ),
                         );
+                    } else if carrier == cpstore::Carrier::Windows {
+                        let signable = self.cp_entries.iter().filter(|e| cp_signable(e)).count();
+                        if n == 0 {
+                            self.set_status(
+                                MsgKind::Info,
+                                "Windows: сертификаты не найдены в хранилище «Личное»",
+                            );
+                        } else {
+                            self.set_status(
+                                MsgKind::Ok,
+                                format!(
+                                    "Windows: сертификатов: {}; доступно для подписи: {}",
+                                    n, signable
+                                ),
+                            );
+                        }
                     } else {
                         self.set_status(
                             MsgKind::Ok,
@@ -1884,8 +1913,9 @@ mod win {
                         .cp_current()
                         .map(|e| e.info.certificate.is_some())
                         .unwrap_or(false);
+                    let signable = st.cp_current().map(cp_signable).unwrap_or(false);
                     EnableWindow(st.controls.btn_cp_export, if has_cert { 1 } else { 0 });
-                    EnableWindow(st.controls.btn_cp_sign, if has_cert { 1 } else { 0 });
+                    EnableWindow(st.controls.btn_cp_sign, if signable { 1 } else { 0 });
                     st.invalidate();
                 });
             }
@@ -2457,7 +2487,7 @@ mod win {
             C_TEXT,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        if st.cp_source == 2 {
+        if st.cp_source == 2 || st.cp_source == 3 {
             text_draw(
                 hdc,
                 st,
@@ -2523,8 +2553,9 @@ mod win {
                         "В выбранных папках контейнеры не найдены. Нажмите «Папка…», чтобы добавить ещё одну папку."
                     }
                 }
-                1 => "Контейнеры в реестре не найдены (HKLM\\SOFTWARE\\WOW6432Node\\Crypto Pro\\Settings\\Users\\<SID>\\Keys).",
-                _ => "Контейнеры на токене не найдены. Подключите токен и нажмите «Обновить».",
+                1 => "Контейнеры в реестре не найдены (HKLM\\SOFTWARE\\WOW6432Node\\Crypto Pro\\Settings\\Users\\<SID>\\Keys).\r\nСертификаты, установленные с привязкой REGISTRY, смотрите в источнике «Windows».",
+                2 => "Контейнеры на токене не найдены. Подключите токен и нажмите «Обновить».",
+                _ => "Сертификаты Windows не найдены в хранилище «Личное» (CurrentUser\\My).",
             };
             text_draw(
                 hdc,

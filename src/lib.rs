@@ -18,6 +18,7 @@ pub mod gui;
 pub mod pbes2;
 pub mod pem;
 pub mod pkcs11;
+pub mod wincerts;
 pub mod pkcs12;
 pub mod pkcs8;
 pub mod tls;

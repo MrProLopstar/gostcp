@@ -13,6 +13,7 @@ use std::net::TcpStream;
 
 use crate::der;
 use crate::gost::curve::Curve;
+use crate::gost::gost89::{self, Gost89, Gost89Cnt, Gost89Mac, SBOX_TC26_Z};
 use crate::gost::hash::streebog256;
 use crate::gost::hmac::{kdf_gost_256, kdf_tree_256, prf_tls_gost_256};
 use crate::gost::keyexpimp::{kexp15, kimp15, KexpCipher};
@@ -48,15 +49,21 @@ const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 pub enum TlsSuite {
     KuznyechikCtrOmac,
     MagmaCtrOmac,
+    CntImit28147,
 }
 
 impl TlsSuite {
-    pub const ALL: [TlsSuite; 2] = [TlsSuite::KuznyechikCtrOmac, TlsSuite::MagmaCtrOmac];
+    pub const ALL: [TlsSuite; 3] = [
+        TlsSuite::KuznyechikCtrOmac,
+        TlsSuite::MagmaCtrOmac,
+        TlsSuite::CntImit28147,
+    ];
 
     pub fn id(self) -> u16 {
         match self {
             TlsSuite::KuznyechikCtrOmac => 0xC100,
             TlsSuite::MagmaCtrOmac => 0xC101,
+            TlsSuite::CntImit28147 => 0xC102,
         }
     }
 
@@ -64,6 +71,7 @@ impl TlsSuite {
         match id {
             0xC100 => Some(TlsSuite::KuznyechikCtrOmac),
             0xC101 => Some(TlsSuite::MagmaCtrOmac),
+            0xC102 => Some(TlsSuite::CntImit28147),
             _ => None,
         }
     }
@@ -72,6 +80,19 @@ impl TlsSuite {
         match self {
             TlsSuite::KuznyechikCtrOmac => "TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC",
             TlsSuite::MagmaCtrOmac => "TLS_GOSTR341112_256_WITH_MAGMA_CTR_OMAC",
+            TlsSuite::CntImit28147 => "TLS_GOSTR341112_256_WITH_28147_CNT_IMIT",
+        }
+    }
+
+    fn is_cnt_imit(self) -> bool {
+        self == TlsSuite::CntImit28147
+    }
+
+    fn finished_len(self) -> usize {
+        if self.is_cnt_imit() {
+            12
+        } else {
+            32
         }
     }
 
@@ -79,6 +100,7 @@ impl TlsSuite {
         match self {
             TlsSuite::KuznyechikCtrOmac => 8,
             TlsSuite::MagmaCtrOmac => 4,
+            TlsSuite::CntImit28147 => 8,
         }
     }
 
@@ -86,6 +108,7 @@ impl TlsSuite {
         match self {
             TlsSuite::KuznyechikCtrOmac => 16,
             TlsSuite::MagmaCtrOmac => 8,
+            TlsSuite::CntImit28147 => 4,
         }
     }
 
@@ -93,6 +116,7 @@ impl TlsSuite {
         match self {
             TlsSuite::KuznyechikCtrOmac => KexpCipher::Kuznyechik,
             TlsSuite::MagmaCtrOmac => KexpCipher::Magma,
+            TlsSuite::CntImit28147 => KexpCipher::Magma,
         }
     }
 
@@ -108,6 +132,7 @@ impl TlsSuite {
                 0xFFFF_FFFF_FE00_0000,
                 0xFFFF_FFFF_FFFF_F000,
             ),
+            TlsSuite::CntImit28147 => (0, 0, 0),
         }
     }
 
@@ -115,6 +140,11 @@ impl TlsSuite {
         match self {
             TlsSuite::KuznyechikCtrOmac => kuznyechik::omac(key, data).to_vec(),
             TlsSuite::MagmaCtrOmac => magma::omac(key, data).to_vec(),
+            TlsSuite::CntImit28147 => {
+                let mut mac = Gost89Mac::new(SBOX_TC26_Z, key, [0u8; 8]);
+                mac.update(data);
+                mac.mac4().to_vec()
+            }
         }
     }
 
@@ -127,6 +157,10 @@ impl TlsSuite {
             TlsSuite::MagmaCtrOmac => {
                 let iv: [u8; 4] = iv.try_into().expect("magma IV must be 4 bytes");
                 magma::ctr_acpkm(key, &iv, data)
+            }
+            TlsSuite::CntImit28147 => {
+                let iv: [u8; 8] = iv.try_into().expect("28147 IV must be 8 bytes");
+                Gost89Cnt::new(SBOX_TC26_Z, key, iv).process(data)
             }
         }
     }
@@ -171,6 +205,55 @@ fn prf(secret: &[u8], label: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
     prf_tls_gost_256(secret, label, seed, len)
 }
 
+/// KEG_28147 (RFC 9189 section 8.3.2): R = VKO_256(d, Q, int(UKM)),
+/// K = CPDivers(UKM, R), where UKM = H[0..8].
+fn keg_28147(
+    priv_key: &PrivateKey,
+    peer: &PublicKey,
+    h: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    if priv_key.curve != peer.curve {
+        return Err("TLS: KEG_28147 keys are on different curves".into());
+    }
+    let ukm: [u8; 8] = h[0..8].try_into().unwrap();
+    let r = vko::vko_key(priv_key, peer, &ukm)?;
+    Ok(gost89::key_diversify(&SBOX_TC26_Z, &r, &ukm))
+}
+
+/// KExp28147 (RFC 9189 section 8.2.2): IV | ECB(K, PS) | gost28147IMIT(IV, K, PS).
+fn kexp28147(key: &[u8; 32], ps: &[u8; 32], iv: &[u8; 8]) -> [u8; 44] {
+    let cipher = Gost89::new(&SBOX_TC26_Z, key);
+    let cek_enc = cipher.encrypt_ecb(ps);
+    let mut mac = Gost89Mac::new(SBOX_TC26_Z, key, *iv);
+    mac.update(ps);
+    let cek_mac = mac.mac4();
+    let mut out = [0u8; 44];
+    out[0..8].copy_from_slice(iv);
+    out[8..40].copy_from_slice(&cek_enc);
+    out[40..44].copy_from_slice(&cek_mac);
+    out
+}
+
+/// KImp28147 (RFC 9189 section 8.2.2).
+fn kimp28147(ps_exp: &[u8], key: &[u8; 32], expected_iv: &[u8; 8]) -> Result<[u8; 32], String> {
+    if ps_exp.len() != 44 {
+        return Err("TLS: bad KImp28147 input length".into());
+    }
+    if &ps_exp[0..8] != expected_iv {
+        return Err("TLS: KImp28147 IV mismatch".into());
+    }
+    let cipher = Gost89::new(&SBOX_TC26_Z, key);
+    let ps_vec = cipher.decrypt_ecb(&ps_exp[8..40]);
+    let ps: [u8; 32] = ps_vec.try_into().map_err(|_| "TLS: bad KImp28147 key length")?;
+    let mut mac = Gost89Mac::new(SBOX_TC26_Z, key, *expected_iv);
+    mac.update(&ps);
+    let cek_mac = mac.mac4();
+    if !ct_eq(&cek_mac, &ps_exp[40..44]) {
+        return Err("TLS: KImp28147 MAC mismatch".into());
+    }
+    Ok(ps)
+}
+
 fn random_array<const N: usize>() -> Result<[u8; N], String> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|e| format!("RNG error: {}", e))?;
@@ -187,12 +270,25 @@ struct DirectionKeys {
 
 impl DirectionKeys {
     fn into_state(self) -> RecordState {
+        let cnt_enc = if self.suite.is_cnt_imit() {
+            let iv: [u8; 8] = self.iv.as_slice().try_into().unwrap();
+            Some(Gost89Cnt::new(SBOX_TC26_Z, &self.enc_key, iv))
+        } else {
+            None
+        };
+        let cnt_mac = if self.suite.is_cnt_imit() {
+            Some(Gost89Mac::new(SBOX_TC26_Z, &self.mac_key, [0u8; 8]))
+        } else {
+            None
+        };
         RecordState {
             suite: self.suite,
             mac_key: self.mac_key,
             enc_key: self.enc_key,
             iv: self.iv,
             seq: 0,
+            cnt_enc,
+            cnt_mac,
         }
     }
 }
@@ -204,6 +300,8 @@ struct RecordState {
     enc_key: [u8; 32],
     iv: Vec<u8>,
     seq: u64,
+    cnt_enc: Option<Gost89Cnt>,
+    cnt_mac: Option<Gost89Mac>,
 }
 
 fn iv_add_seq(iv: &[u8], seq: u64) -> Vec<u8> {
@@ -251,6 +349,31 @@ fn protect_record(
     }
     let suite = state.suite;
     let seq = state.seq;
+    if suite.is_cnt_imit() {
+        let mut header = [0u8; 5];
+        header[0] = content_type;
+        header[1..3].copy_from_slice(&TLS_VERSION);
+        header[3..5].copy_from_slice(&(fragment.len() as u16).to_be_bytes());
+        let mut mac_input = Vec::with_capacity(13 + fragment.len());
+        mac_input.extend_from_slice(&seq.to_be_bytes());
+        mac_input.extend_from_slice(&header);
+        mac_input.extend_from_slice(fragment);
+        let mac_state = state.cnt_mac.as_mut().ok_or("TLS: missing CNT_IMIT MAC state")?;
+        mac_state.update(&mac_input);
+        let mac = mac_state.mac4();
+        let mut plain = Vec::with_capacity(fragment.len() + 4);
+        plain.extend_from_slice(fragment);
+        plain.extend_from_slice(&mac);
+        let stream = state.cnt_enc.as_mut().ok_or("TLS: missing CNT_IMIT stream state")?;
+        let enc = stream.process(&plain);
+        let mut rec = Vec::with_capacity(5 + enc.len());
+        rec.push(content_type);
+        rec.extend_from_slice(&TLS_VERSION);
+        rec.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&enc);
+        state.seq += 1;
+        return Ok(rec);
+    }
     let k_mac = tlstree(suite, &state.mac_key, seq);
     let k_enc = tlstree(suite, &state.enc_key, seq);
     let iv = iv_add_seq(&state.iv, seq);
@@ -291,6 +414,27 @@ fn unprotect_record(
         return Err("TLS: decrypted fragment exceeds 2^14 bytes".into());
     }
     let seq = state.seq;
+    if suite.is_cnt_imit() {
+        let stream = state.cnt_enc.as_mut().ok_or("TLS: missing CNT_IMIT stream state")?;
+        let plain = stream.process(fragment);
+        let (data, recv_mac) = plain.split_at(plain.len() - 4);
+        let mut header = [0u8; 5];
+        header[0] = content_type;
+        header[1..3].copy_from_slice(&version);
+        header[3..5].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        let mut mac_input = Vec::with_capacity(13 + data.len());
+        mac_input.extend_from_slice(&seq.to_be_bytes());
+        mac_input.extend_from_slice(&header);
+        mac_input.extend_from_slice(data);
+        let mac_state = state.cnt_mac.as_mut().ok_or("TLS: missing CNT_IMIT MAC state")?;
+        mac_state.update(&mac_input);
+        let expected = mac_state.mac4();
+        if !ct_eq(&expected, recv_mac) {
+            return Err("TLS: record MAC verification failed".into());
+        }
+        state.seq += 1;
+        return Ok(data.to_vec());
+    }
     let k_mac = tlstree(suite, &state.mac_key, seq);
     let k_enc = tlstree(suite, &state.enc_key, seq);
     let iv = iv_add_seq(&state.iv, seq);
@@ -744,12 +888,9 @@ fn expand_keys(
     )
 }
 
-fn finished_verify_data(ms: &[u8; 48], label: &[u8], transcript: &[u8]) -> [u8; 32] {
+fn finished_verify_data(ms: &[u8; 48], label: &[u8], transcript: &[u8], len: usize) -> Vec<u8> {
     let h = streebog256(transcript);
-    let out = prf(ms, label, &h, 32);
-    let mut v = [0u8; 32];
-    v.copy_from_slice(&out);
-    v
+    prf(ms, label, &h, len)
 }
 
 // ---------------------------------------------------------------------------
@@ -763,6 +904,25 @@ fn make_client_key_exchange(
     suite: TlsSuite,
 ) -> Result<Vec<u8>, String> {
     let eph = PrivateKey::generate(server_pub.curve)?;
+    if suite.is_cnt_imit() {
+        let k_exp = keg_28147(&eph, server_pub, h)?;
+        let iv: [u8; 8] = h[0..8].try_into().unwrap();
+        let ps_exp = kexp28147(&k_exp, pms, &iv);
+        let encrypted_key = der::seq(&[
+            der::octet_string(&ps_exp[8..40]),
+            der::octet_string(&ps_exp[40..44]),
+        ]);
+        let spki = x509::encode_spki(&eph.public_key());
+        let spki_tlv = der::parse_one(&spki).map_err(|e| format!("TLS: bad SPKI: {}", e))?;
+        let spki_implicit = der::tlv(0xa0, spki_tlv.content);
+        let mut tp = Vec::new();
+        tp.extend_from_slice(&der::oid("1.2.643.7.1.2.5.1.1"));
+        tp.extend_from_slice(&spki_implicit);
+        tp.extend_from_slice(&der::octet_string(&ps_exp[0..8]));
+        let transport = der::tlv(0xa0, &tp);
+        let key_blob = der::seq(&[encrypted_key, transport]);
+        return Ok(der::seq(&[key_blob]));
+    }
     let keg = keg(&eph, server_pub, h)?;
     let mut mac = [0u8; 32];
     let mut enc = [0u8; 32];
@@ -786,9 +946,72 @@ fn parse_client_key_exchange(
     suite: TlsSuite,
     body: &[u8],
 ) -> Result<[u8; 32], String> {
-    let tlv = der::parse_one(body).map_err(|e| format!("TLS: bad GostKeyTransport: {}", e))?;
-    der::expect(tlv, 0x30, "GostKeyTransport")?;
+    let tlv = der::parse_one(body).map_err(|e| format!("TLS: bad key exchange: {}", e))?;
+    der::expect(tlv, 0x30, "key exchange")?;
     let parts = der::children(tlv.content)?;
+    if suite.is_cnt_imit() {
+        // TLSGostKeyTransportBlob ::= SEQUENCE { keyBlob GostR3410-KeyTransport }
+        let key_blob = parts.first().ok_or("TLS: empty key transport blob")?;
+        der::expect(*key_blob, 0x30, "GostR3410-KeyTransport")?;
+        let kb = der::children(key_blob.content)?;
+        if kb.len() < 2 {
+            return Err("TLS: GostR3410-KeyTransport too short".into());
+        }
+        der::expect(kb[0], 0x30, "Gost28147-89-EncryptedKey")?;
+        let enc_parts = der::children(kb[0].content)?;
+        let mut cek_enc: Option<&[u8]> = None;
+        let mut cek_mac: Option<&[u8]> = None;
+        for p in enc_parts {
+            if p.tag == 0x04 {
+                if p.content.len() == 32 {
+                    cek_enc = Some(p.content);
+                } else if p.content.len() == 4 {
+                    cek_mac = Some(p.content);
+                }
+            } else if p.tag == 0x80 || p.tag == 0xa0 {
+                // optional maskKey [0] IMPLICIT OCTET STRING (unused by KImp28147)
+            }
+        }
+        let cek_enc = cek_enc.ok_or("TLS: missing CEK_ENC")?;
+        let cek_mac = cek_mac.ok_or("TLS: missing CEK_MAC")?;
+        if kb[1].tag != 0xa0 {
+            return Err("TLS: missing GOST transportParameters".into());
+        }
+        let tp = der::children(kb[1].content)?;
+        if tp.is_empty() {
+            return Err("TLS: empty transportParameters".into());
+        }
+        let param_oid = der::tlv_oid(tp[0])?;
+        if param_oid != "1.2.643.7.1.2.5.1.1" {
+            return Err(format!(
+                "TLS: unsupported 28147 parameter set {}",
+                param_oid
+            ));
+        }
+        let mut eph_pub: Option<PublicKey> = None;
+        let mut iv: Option<[u8; 8]> = None;
+        for p in tp.iter().skip(1) {
+            match p.tag {
+                0xa0 => eph_pub = Some(x509::decode_spki_implicit(p.content)?),
+                0x04 if p.content.len() == 8 => {
+                    iv = Some(p.content.try_into().unwrap());
+                }
+                _ => {}
+            }
+        }
+        let eph_pub = eph_pub.ok_or("TLS: missing ephemeralPublicKey")?;
+        let iv = iv.ok_or("TLS: missing ukm/IV")?;
+        if eph_pub.curve != server_key.curve {
+            return Err("TLS: ephemeral key curve does not match server key".into());
+        }
+        let k_exp = keg_28147(server_key, &eph_pub, h)?;
+        let mut ps_exp = Vec::with_capacity(44);
+        ps_exp.extend_from_slice(&iv);
+        ps_exp.extend_from_slice(cek_enc);
+        ps_exp.extend_from_slice(cek_mac);
+        let expected_iv: [u8; 8] = h[0..8].try_into().unwrap();
+        return kimp28147(&ps_exp, &k_exp, &expected_iv);
+    }
     if parts.len() < 2 {
         return Err("TLS: GostKeyTransport too short".into());
     }
@@ -1066,7 +1289,8 @@ pub fn client_handshake_with_suites(
     }
 
     // Client CCS + Finished
-    let client_finished = finished_verify_data(&ms, b"client finished", &transcript);
+    let client_finished =
+        finished_verify_data(&ms, b"client finished", &transcript, suite.finished_len());
     let client_finished_raw = encode_handshake(HS_FINISHED, &client_finished);
     transcript.extend_from_slice(&client_finished_raw);
     conn.send_change_cipher_spec(client_keys)?;
@@ -1075,10 +1299,15 @@ pub fn client_handshake_with_suites(
     // Server CCS + Finished
     conn.recv_change_cipher_spec(server_keys)?;
     let (mt, body, raw) = conn.recv_handshake()?;
-    if mt != HS_FINISHED || body.len() != 32 {
+    if mt != HS_FINISHED || body.len() != suite.finished_len() {
         return Err("TLS: expected server Finished".into());
     }
-    let expected = finished_verify_data(&ms, b"server finished", &transcript);
+    let expected = finished_verify_data(
+        &ms,
+        b"server finished",
+        &transcript,
+        suite.finished_len(),
+    );
     if !ct_eq(&body, &expected) {
         return Err("TLS: server Finished verify_data mismatch".into());
     }
@@ -1226,17 +1455,23 @@ pub fn server_handshake(
     // Client CCS + Finished
     conn.recv_change_cipher_spec(client_keys)?;
     let (mt, body, raw) = conn.recv_handshake()?;
-    if mt != HS_FINISHED || body.len() != 32 {
+    if mt != HS_FINISHED || body.len() != suite.finished_len() {
         return Err("TLS: expected client Finished".into());
     }
-    let expected = finished_verify_data(&ms, b"client finished", &transcript);
+    let expected = finished_verify_data(
+        &ms,
+        b"client finished",
+        &transcript,
+        suite.finished_len(),
+    );
     if !ct_eq(&body, &expected) {
         return Err("TLS: client Finished verify_data mismatch".into());
     }
     transcript.extend_from_slice(&raw);
 
     // Server CCS + Finished
-    let server_finished = finished_verify_data(&ms, b"server finished", &transcript);
+    let server_finished =
+        finished_verify_data(&ms, b"server finished", &transcript, suite.finished_len());
     let server_finished_raw = encode_handshake(HS_FINISHED, &server_finished);
     transcript.extend_from_slice(&server_finished_raw);
     conn.send_change_cipher_spec(server_keys)?;
@@ -1331,6 +1566,8 @@ mod tests {
             enc_key,
             iv: vec![0u8; 4],
             seq: 0,
+            cnt_enc: None,
+            cnt_mac: None,
         };
         let rec = protect_record(&mut state, RT_APPLICATION_DATA, &[0u8; 7]).unwrap();
         assert_eq!(
@@ -1343,6 +1580,8 @@ mod tests {
             enc_key,
             iv: vec![0u8; 4],
             seq: 0,
+            cnt_enc: None,
+            cnt_mac: None,
         };
         let pt = unprotect_record(&mut rd, rec[0], [rec[1], rec[2]], &rec[5..]).unwrap();
         assert_eq!(pt, vec![0u8; 7]);
@@ -1354,6 +1593,8 @@ mod tests {
             enc_key,
             iv: vec![0u8; 4],
             seq: 4095,
+            cnt_enc: None,
+            cnt_mac: None,
         };
         let rec = protect_record(&mut state, RT_APPLICATION_DATA, &vec![0u8; 0x400]).unwrap();
         assert_eq!(rec.len(), 5 + 0x408);
@@ -1369,6 +1610,8 @@ mod tests {
             enc_key,
             iv: vec![0u8; 8],
             seq: 0,
+            cnt_enc: None,
+            cnt_mac: None,
         };
         let rec = protect_record(&mut state, RT_APPLICATION_DATA, &[0u8; 15]).unwrap();
         assert_eq!(
@@ -1383,6 +1626,8 @@ mod tests {
             enc_key,
             iv: vec![0x11; 8],
             seq: 63,
+            cnt_enc: None,
+            cnt_mac: None,
         };
         let rec = protect_record(&mut st, RT_APPLICATION_DATA, &payload).unwrap();
         let mut rd = RecordState {
@@ -1391,6 +1636,8 @@ mod tests {
             enc_key,
             iv: vec![0x11; 8],
             seq: 63,
+            cnt_enc: None,
+            cnt_mac: None,
         };
         let pt = unprotect_record(&mut rd, rec[0], [rec[1], rec[2]], &rec[5..]).unwrap();
         assert_eq!(pt, payload);
@@ -1404,6 +1651,8 @@ mod tests {
             enc_key,
             iv: vec![0x11; 8],
             seq: 63,
+            cnt_enc: None,
+            cnt_mac: None,
         };
         assert!(unprotect_record(&mut rd, bad[0], [bad[1], bad[2]], &bad[5..]).is_err());
     }
@@ -1629,4 +1878,140 @@ mod tests {
         let (suite, _) = echo_handshake(Curve::P512C, &[TlsSuite::KuznyechikCtrOmac], false);
         assert_eq!(suite, TlsSuite::KuznyechikCtrOmac);
     }
+
+    #[test]
+    fn rfc9189_cnt_imit_record_vectors() {
+        let keys = DirectionKeys {
+            suite: TlsSuite::CntImit28147,
+            mac_key: [0xff; 32],
+            enc_key: [0x00; 32],
+            iv: vec![0u8; 8],
+        };
+        let mut wr = keys.clone().into_state();
+        let rec0 = protect_record(&mut wr, RT_APPLICATION_DATA, &[0u8; 7]).unwrap();
+        assert_eq!(hex::encode(&rec0), "170303000b8671cdbf3c1aae0f624b04");
+
+        let rec1 = protect_record(&mut wr, RT_APPLICATION_DATA, &vec![0u8; 0x800]).unwrap();
+        assert_eq!(rec1.len(), 5 + 0x804);
+        assert_eq!(
+            hex::encode(&rec1[..16]),
+            "1703030804cfaa0cb42fa5a47a133d73"
+        );
+        assert_eq!(
+            hex::encode(&rec1[rec1.len() - 12..]),
+            "96f9a8881fad834596968447"
+        );
+
+        // Decrypt both records in sequence with a fresh peer state.
+        let mut rd = keys.into_state();
+        let pt0 = unprotect_record(&mut rd, rec0[0], [rec0[1], rec0[2]], &rec0[5..]).unwrap();
+        assert_eq!(pt0, vec![0u8; 7]);
+        let pt1 = unprotect_record(&mut rd, rec1[0], [rec1[1], rec1[2]], &rec1[5..]).unwrap();
+        assert_eq!(pt1, vec![0u8; 0x800]);
+
+        // Tampering with the second record after a valid first record must fail.
+        let mut bad = rec1.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        let mut rd = DirectionKeys {
+            suite: TlsSuite::CntImit28147,
+            mac_key: [0xff; 32],
+            enc_key: [0x00; 32],
+            iv: vec![0u8; 8],
+        }
+        .into_state();
+        let pt0 = unprotect_record(&mut rd, rec0[0], [rec0[1], rec0[2]], &rec0[5..]).unwrap();
+        assert_eq!(pt0.len(), 7);
+        assert!(unprotect_record(&mut rd, bad[0], [bad[1], bad[2]], &bad[5..]).is_err());
+    }
+
+    #[test]
+    fn rfc9189_cnt_imit_handshake_vectors() {
+        let h = arr32("fbf39d10e800af70e7aa22c110da94a99a5898d84527c7cbdec11e5339906a1a");
+        let pms = arr32("ce0dd6b6704212152be4695a7e89f64c8929a40dbf0a5a55c2ce002b06bab62f");
+
+        let qs = pubkey_be(
+            Curve::P512A,
+            "16db0566c0278ac8204143994824236d97f36a13d5433e990b2eac859d2e9b7ae054794655389158b8242923e3841b1424fd89f221701c89d9a3bf6a9f946795",
+            "d01e80dec5bd23c8bc6b85f12bbb1635a5ae7ad50de24fb8fd02cb285a4ae65a7d6fbb99aaffda80629826f2f7f73282220444761615a06d082077c4a00fd4cf",
+        );
+        let ds = privkey_be(
+            Curve::P512A,
+            "5f1e83afa2c4cb2c5633c51380e84e374b013ee7c238330709080ce914b442d434eb016d23fb63fedc18b62d9da93d26b3b9ce6f663b383303bd5930ed41608b",
+        );
+        let qe = pubkey_be(
+            Curve::P512A,
+            "4b9cb381bcc737e493e43b2d7fd95bfe2aef6be8f6224882e5e559ada08170dc49a815b3a1b3b323d2b50195153cfc60dd6139c3770c5762a6a7719fabf84bfb",
+            "95cef28392c846a5eefcb51c84e4960a77b77d0d85ebd22061bfda0013c5ab6c42ddd04973f65d2aeb8a5427a53d6872cf2d68f5f722c4640d7aaf2e0194fbd0",
+        );
+        let de = privkey_be(
+            Curve::P512A,
+            "c96486b1a3732389a162f5ad0145d53743c9ac27d42acf1091ce7ef67e6c3cca0f6c879b2da3c1607648baeb96471bd2078df5caaa4fa83ecc0ffd6d3c8e5d56",
+        );
+        // KEG_28147: R = VKO_256(d, Q, int(UKM)), K = CPDivers(UKM, R) (param Z).
+        let r_expected = hx("3fd999d1684a15cc9bdd5a35067af69817150022e09554ac791a60f161f55349");
+        let ukm8: [u8; 8] = h[0..8].try_into().unwrap();
+        assert_eq!(
+            vko::vko_key(&de, &qs, &ukm8).unwrap().as_slice(),
+            r_expected.as_slice()
+        );
+        let k1 = keg_28147(&de, &qs, &h).unwrap();
+        let k2 = keg_28147(&ds, &qe, &h).unwrap();
+        assert_eq!(k1, k2);
+        assert_eq!(
+            hex::encode(k1),
+            "6f8c688cad30b8d72e1700ec4e4e7dafec0e0c97cd72f3e8cbe36dd5d295edeb"
+        );
+        let iv: [u8; 8] = h[0..8].try_into().unwrap();
+        let ps_exp = kexp28147(&k1, &pms, &iv);
+        assert_eq!(
+            hex::encode(ps_exp),
+            "fbf39d10e800af70d622d167a5642e29525a295cb9f28f96f28b0efaa7d3a2bee149b01178c2dfd54c933657"
+        );
+        assert_eq!(kimp28147(&ps_exp, &k1, &iv).unwrap(), pms);
+
+        // Standard (non-EMS) master secret, key expansion and Finished vectors.
+        let cr = hx("6a523d6880dcc2dc75ccc43cfd04b616f5c3757b8077b76a9b504949fd3bfdb8");
+        let sr = hx("fe92c9516d0e1a67a04c33cd7f2c90b15e76dcc30815c19f92a6d100915af2db");
+        let ms_expected = arr48(
+            "be5746c8bbb7847e978fd4c94f523452442c8eb172fde6281c18c54463b1f94c\
+             2bd9814005416dbb0f90a57ea4e06b50",
+        );
+        let ms = compute_master_secret(&pms, false, &[], &cr, &sr);
+        assert_eq!(ms, ms_expected);
+        let (ck, sk) = expand_keys(TlsSuite::CntImit28147, &ms, &cr, &sr);
+        assert_eq!(
+            hex::encode(&ck.mac_key),
+            "f337f6a86ff31fca52ea647cdee3b78334ab77b57fe0db2fc0c871ecdcaca5a8"
+        );
+        assert_eq!(
+            hex::encode(&ck.enc_key),
+            "4e5bc32d4430af5893116acf81a3be0c90d2ea8e76e0840728baf5e2b2f940c0"
+        );
+        assert_eq!(hex::encode(&ck.iv), "d921a84b07ff98af");
+        assert_eq!(
+            hex::encode(&sk.enc_key),
+            "ae18267bb634c16a1d1ac1247350954b2fee9b77f30d18d554012b437860870a"
+        );
+        assert_eq!(hex::encode(&sk.iv), "8c82386b91fbba64");
+        let hash_hm = arr32("f8d6feeb17644d17b03836a651eb8769bdeaa2d3eb1847f69191427c30d0178e");
+        let client_verify = prf(&ms, b"client finished", &hash_hm, 12);
+        assert_eq!(
+            hex::encode(&client_verify),
+            "d3ee1dea725cd7080c744311"
+        );
+        let hash_srv = arr32("9c9fc4e3325b5fb370b9942a71d26ef01071d8a5a18f69e8c20b70cc90e9a946");
+        let server_verify = prf(&ms, b"server finished", &hash_srv, 12);
+        assert_eq!(
+            hex::encode(&server_verify),
+            "d6a2a697e9f23db0f9017a79"
+        );
+    }
+
+    #[test]
+    fn rfc9189_handshake_echo_256_cnt_imit_client_auth() {
+        let (suite, _) = echo_handshake(Curve::P256A, &[TlsSuite::CntImit28147], true);
+        assert_eq!(suite, TlsSuite::CntImit28147);
+    }
 }
+

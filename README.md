@@ -9,7 +9,7 @@
 и TLS 1.2 с ГОСТ-шифрами (RFC 9189).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.17.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + CAdES-X Type 1/2 + CAdES-A + TLS 1.2 ГОСТ (RFC 9189) + все наборы параметров 256/512, фиксированный constant-time ECC-бэкенд)**. Лицензия: **MIT**.
+Статус: **v0.18.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + CAdES-X Type 1/2 + CAdES-A + TLS 1.2 ГОСТ (RFC 9189, все три cipher suite) + все наборы параметров 256/512, фиксированный constant-time ECC-бэкенд)**. Лицензия: **MIT**.
 
 ---
 
@@ -35,7 +35,7 @@
 | CAdES-X Type 1/2 и CAdES-A: метки времени `escTimeStamp` (`...2.25`, значение подписи + метка подписи + ссылки) и `certCRLTimestamp` (`...2.26`, ссылки), архивная метка `archiveTimestampV2` (`...2.48`, `encapContentInfo` + внешний контент + `certificates`/`crls` + `SignerInfo` без более поздних архивных меток); `cms verify` проверяет подпись TSA и imprint каждой метки | `gostcp cms add-validation --cades-x-type1\|--cades-x-type2\|--cades-a --tsa-cert ... --tsa-key ... [--detached ...]`, `cms verify` |
 | Метки времени RFC 3161 (TSP): запросы TimeStampReq, разбор и проверка TimeStampResp/токена (CMS SignedData с `id-ct-TSTInfo`), выпуск ответа TSA, проверка imprint/nonce/цепочки; CAdES-T — метка времени подписи в `unsignedAttrs` (`--tsa-cert`/`--tsa-key`) и её проверка в `cms verify` | `gostcp tsp request`, `tsp info`, `tsp verify`, `tsp issue`, `cms sign --tsa-cert ... --tsa-key ...` |
 | Constant-time ECC-бэкенд: фиксированная ширина 8×64 бит, Montgomery-арифметика поля и порядка q, безветвевые формулы Якоби, равномерная лестница с фиксированным числом итераций (256/512), обращение по Ферма | `gostcp::gost::curve`, все операции с ключами, подписями, VKO, CMS, CRL, OCSP, TSP |
-| TLS 1.2 с ГОСТ-шифрами (RFC 9189): `TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC` (`0xC100`) и `..._MAGMA_CTR_OMAC` (`0xC101`), TLSTREE, KEG (VKO + KDF_TREE / Streebog-512), KExp15/KImp15, Streebog-256 PRF, EMS (RFC 7627), `Finished`, клиентская аутентификация (`CertificateRequest`/`CertificateVerify`), записи CTR-ACPKM + OMAC; клиент и echo-сервер | `gostcp tls client`, `gostcp tls server` |
+| TLS 1.2 с ГОСТ-шифрами (RFC 9189): `TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC` (`0xC100`), `..._MAGMA_CTR_OMAC` (`0xC101`) и `..._28147_CNT_IMIT` (`0xC102`); TLSTREE, KEG/KEG_28147 (VKO + KDF_TREE / Streebog-512 / CPDivers), KExp15/KImp15 и KExp28147/KImp28147, Streebog-256 PRF, EMS (RFC 7627), `Finished` (32/12 байт), клиентская аутентификация (`CertificateRequest`/`CertificateVerify`), записи CTR-ACPKM + OMAC и ГОСТ 28147-89 CNT + imitovstavka с key meshing; клиент и echo-сервер | `gostcp tls client`, `gostcp tls server` |
 
 ### Проверено эталонными векторами и реальным КриптоПро CSP
 
@@ -63,7 +63,7 @@
   - DigestedData: `cms digest` (Стрибог-512) → `cms digest-verify`, отделённый контент (`--detached`), отказ при подмене дайджеста;
   - CAdES-X Long/LT: `cms add-validation` с цепочкой CA и OCSP/CRL → `cms verify --ca root` без `--cert`/`--ocsp` строит цепочку и проверяет отзыв по встроенным данным; добавлены `complete-certificate-references` и `complete-revocation-references` (2 cert refs, 3 CrlOcspRef); отказ при отозванном по встроенному OCSP; КриптоПро проверяет подпись с добавленными unsigned-атрибутами;
   - CAdES-X Type 1/2 и CAdES-A: `cms add-validation --cades-x-type1`/`--cades-x-type2`/`--cades-a` с локальным TSA → `cms verify` проверяет imprint и подпись каждой метки (включая цепочку из двух архивных меток «2 archive timestamp(s)» и отсоединённую подпись с `--detached`); КриптоПро (`-sfsign -verify`) принимает подписи с CAdES-X/CAdES-A-атрибутами.
-- **RFC 9189 (TLS 1.2 с ГОСТ-шифрами)**: TLSTREE (A.1.1, Магма и Кузнечик), защита записей (A.1.2, Магма seq 0 и 4095, Кузнечик seq 0), handshake-векторы A.1.3.1/A.1.3.2 (KEG_256/KEG_512, KExp15/KImp15, EMS, PRF, key expansion, `Finished`) — совпадают; локальные handshake-тесты client/server с Кузнечиком и Магмой (256/512-битные ключи, взаимная аутентификация) и обмен данными проходят.
+- **RFC 9189 (TLS 1.2 с ГОСТ-шифрами)**: TLSTREE (A.1.1, Магма и Кузнечик), защита записей CTR_OMAC (A.1.2, Магма seq 0 и 4095, Кузнечик seq 0), handshake-векторы CTR_OMAC (A.1.3.1/A.1.3.2: KEG_256/KEG_512, KExp15/KImp15, EMS, PRF, key expansion, `Finished`), а также CNT_IMIT (A.2.1: записи seq 0 и seq 1 с key meshing; A.2.2: KEG_28147, KExp28147/KImp28147, `master secret` без EMS, key expansion, `Finished` 12 байт) — совпадают; локальные handshake-тесты client/server на всех трёх cipher suites (256/512-битные ключи, взаимная аутентификация) и обмен данными проходят.
 
 ## Чего пока нет
 
@@ -74,15 +74,15 @@
 - KeyAgreeRecipientInfo / kexp15 (TC26-конверты из gost-engine), Магма-PFX только читается (экспорт PFX использует Кузнечик); параметризованные варианты ГОСТ Р 34.11-94 (тестовый и др.) не добавлены — используется CryptoPro-набор;
 - архивы ASiC, XMLDSig, S/MIME-обвязка; автоматическая загрузка CRL/OCSP/TSA по сети не реализована (используются локальные файлы и локальный TSA); встраивание во внешнюю метку времени в CMS выполняется локальным TSA (`--tsa-cert`/`--tsa-key`), отдельной команды «прикрепить готовый токен к подписи» пока нет; метки CAdES-X/CAdES-A проверяются на целостность imprint и подпись TSA, но без отдельной проверки цепочки TSA до доверенного корня;
 - **constant-time**: поле и скаляры переведены на фиксированную ширину (8×64 бит, Montgomery-умножение/редукция), формулы сложения/удвоения Якоби и лестница скалярного умножения безветвевые с фиксированным числом итераций (256/512), обращение по Ферма; `num-bigint` остался только на границе API (разбор/сериализация ключей и подписей) и в публичном вспомогательном `mod_inv`, поэтому для строгих требований всё ещё нужен независимый аудит;
-- TLS: не реализованы TLS 1.3 с ГОСТ (draft), шифр `TLS_GOSTR341112_256_WITH_28147_CNT_IMIT` (`0xC102`, ГОСТ 28147-89 CNT/IMIT), возобновление сессий и session tickets; живой интероп с `csptest -tlss` не проверялся (для сервера КриптоПро нужен ключевой контейнер в хранилище), проверка — по векторам RFC 9189 и собственным client/server;
+- TLS: не реализованы TLS 1.3 с ГОСТ (draft), возобновление сессий и session tickets; живой интероп с `csptest -tlss` не проверялся (для сервера КриптоПро нужен ключевой контейнер в хранилище), проверка — по векторам RFC 9189 (включая CNT_IMIT A.2) и собственным client/server;
 - PKCS#11 (токены), Windows CNG/CryptoAPI-провайдер, браузерный плагин.
 
 ## Сборка и тесты
 
 ```powershell
 cargo build --release        # бинарник: target\release\gostcp.exe
-cargo test                   # 66 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
-cargo test --release         # все 68 тестов, ~3 с
+cargo test                   # 69 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
+cargo test --release         # все 71 тест, ~3 с
 pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 116 кросс-проверок с КриптоПро
 ```
 
@@ -207,7 +207,7 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
 - `cert self-signed/issue/csr`: `--der` — вывести DER вместо PEM.
 - `keygen`/`pfx export`: `--iterations N` (PBKDF2, по умолчанию 100 000).
 - `pfx extract`: `--key-out`, `--cert-out`, `--der`.
-- `tls client`: `--connect host:port`, `--ca <cert>` (можно несколько), `--insecure`, `--cert/--key` (клиентский сертификат), `--data <file>` (иначе stdin), `-o <file>` (иначе stdout), `--magma`/`--kuznyechik` (ограничить список шифров), `--verbose`.
+- `tls client`: `--connect host:port`, `--ca <cert>` (можно несколько), `--insecure`, `--cert/--key` (клиентский сертификат), `--data <file>` (иначе stdin), `-o <file>` (иначе stdout), `--magma`/`--kuznyechik`/`--cnt-imit` (ограничить список шифров), `--verbose`.
 - `tls server`: `--bind host:port`, `--cert`, `--key`, `--chain <cert>` (можно несколько), `--client-ca <cert>` (требовать клиентский сертификат), `--timeout <секунды>`.
 
 ## Совместимость с КриптоПро и форматы
@@ -307,22 +307,33 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
   double-and-add-always выполняет фиксированное число итераций (256 бит для 256-битных кривых, 512 для
   512-битных), обращение поля — по Ферма (`a^(p-2)`). `BigUint` используется только на границе API
   (разбор/сериализация ключей, подписей и точек) и в публичном вспомогательном `mod_inv`.
-- **TLS 1.2 с ГОСТ-шифрами (RFC 9189).** Поддерживаются cipher suites
-  `TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC` (`0xC100`) и
-  `TLS_GOSTR341112_256_WITH_MAGMA_CTR_OMAC` (`0xC101`). Запись: TLSTREE для
-  `K_MAC_seqnum`/`K_ENC_seqnum` (три уровня `KDF_GOSTR3411_2012_256` с константами
-  `C_1..C_3`), MAC OMAC по `seqnum || type || version || length || fragment`,
-  шифрование `CTR-ACPKM` (секция 4 КБ для Кузнечика, 1 КБ для Магмы) с
-  `IV_seqnum = sender_write_IV + seqnum`. Handshake: `ClientHello`/`ServerHello` с
+- **TLS 1.2 с ГОСТ-шифрами (RFC 9189).** Поддерживаются все три cipher suites:
+  `TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC` (`0xC100`),
+  `TLS_GOSTR341112_256_WITH_MAGMA_CTR_OMAC` (`0xC101`) и
+  `TLS_GOSTR341112_256_WITH_28147_CNT_IMIT` (`0xC102`).
+  Запись CTR_OMAC: TLSTREE для `K_MAC_seqnum`/`K_ENC_seqnum` (три уровня
+  `KDF_GOSTR3411_2012_256` с константами `C_1..C_3`), MAC OMAC по
+  `seqnum || type || version || length || fragment`, шифрование `CTR-ACPKM`
+  (секция 4 КБ для Кузнечика, 1 КБ для Магмы) с `IV_seqnum = sender_write_IV + seqnum`.
+  Запись CNT_IMIT: непрерывный поток ГОСТ 28147-89 CNT (param Z) с CryptoPro key meshing
+  каждые 1024 байта и непрерывная имитовставка `gostIMIT28147` (IV = 0, 4 байта,
+  key meshing без изменения состояния MAC) по `seqnum || header || fragment`, шифрование
+  `fragment || MAC` тем же потоком. Handshake: `ClientHello`/`ServerHello` с
   `signature_algorithms` `{8,64}/{8,65}`, EMS (RFC 7627) и `renegotiation_info`;
-  `ClientKeyExchange` — DER `GostKeyTransport { keyExp, ephemeralPublicKey }`, где
-  `K_EXP_MAC||K_EXP_ENC = KEG(d_eph, Q_s, HASH(r_c|r_s))` (KEG_256 = VKO_256 +
+  `ClientKeyExchange` для CTR_OMAC — DER `GostKeyTransport { keyExp, ephemeralPublicKey }`,
+  где `K_EXP_MAC||K_EXP_ENC = KEG(d_eph, Q_s, HASH(r_c|r_s))` (KEG_256 = VKO_256 +
   `KDF_TREE(..., "kdf tree", H[17..24], L=512)`, KEG_512 = VKO_512/Streebog-512),
-  `keyExp = KExp15(PS, K_EXP_MAC, K_EXP_ENC, H[25..24+n/2])`.
+  `keyExp = KExp15(PS, K_EXP_MAC, K_EXP_ENC, H[25..24+n/2])`. Для CNT_IMIT —
+  `TLSGostKeyTransportBlob` с `Gost28147-89-EncryptedKey` (`CEK_ENC`, `CEK_MAC`) и
+  `[0] IMPLICIT GostR3410-TransportParameters` (`OID param Z`, `[0] IMPLICIT SPKI`
+  эфемерного ключа, `ukm = IV`): `R = VKO_256(d, Q, int(H[1..8]))`,
+  `K_EXP = CPDivers(H[1..8], R)` (param Z), `CEK_ENC = ECB(K_EXP, PS)`,
+  `CEK_MAC = gost28147IMIT(H[1..8], K_EXP, PS)`.
   Ключи: `master_secret = PRF(PS, "extended master secret"|"master secret", ...)`,
   `key_block = PRF(MS, "key expansion", r_s|r_c)`, `Finished` —
-  `PRF(MS, "client/server finished", HASH(transcript))` (Стрибог-256, 32 байта);
-  `CertificateVerify` подписывает `HASH(transcript)` в формате `str_l(r)||str_l(s)`.
+  `PRF(MS, "client/server finished", HASH(transcript))` (Стрибог-256; 32 байта для
+  CTR_OMAC и 12 байт для CNT_IMIT); `CertificateVerify` подписывает `HASH(transcript)`
+  в формате `str_l(r)||str_l(s)`.
   `--ca` проверяет цепочку сертификата сервера (с промежуточными из `Certificate`),
   `--client-ca` включает обязательную клиентскую аутентификацию (`CertificateRequest`
   с типами 67/68 и проверка `CertificateVerify`).
@@ -350,7 +361,7 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
 - при импорте legacy-PFX КриптоПро MAC конверта не проверяется (как и в gost-engine), KEK/CEK-обёртка не аутентифицируется по `mac` полю CEK;
 - CMS EnvelopedData не аутентифицирует шифртекст (как и стандартный CMS): изменение контента меняет только расшифрованный текст, целостность даёт подпись;
 - независимый аудит не проводился; проверка отзыва выполняется только по явно указанным локальным файлам (`--crl` / `--ocsp`), без автоматической загрузки из сети;
-- TLS 1.2 не использует PFS (схема RFC 9189 переносит PS на статическом ключе сервера), не поддерживает возобновление сессий и `0xC102` (CNT_IMIT); это учебно-практическая реализация профиля RFC 9189, не проходившая внешний TLS-аудит.
+- TLS 1.2 не использует PFS (схема RFC 9189 переносит PS на статическом ключе сервера), не поддерживает возобновление сессий; CNT_IMIT использует 4-байтовую имитовставку (как определено RFC 9189, вероятность подделки ~2^-32); это учебно-практическая реализация профиля RFC 9189, не проходившая внешний TLS-аудит.
 
 Использовать для экспериментов, интеграций, внутренних инструментов. Для высоких требований —
 после замены арифметики на constant-time бэкенд и аудита.
@@ -380,7 +391,7 @@ src/
   crl.rs                CRL: разбор, проверка подписи/срока, выпуск
   ocsp.rs               OCSP (RFC 6960): запросы, ответы, проверка подписи, выпуск
   tsp.rs                RFC 3161 TSP: запросы, ответы, токены меток времени, TSA
-  tls.rs                TLS 1.2 с ГОСТ-шифрами (RFC 9189): handshake, TLSTREE, KEG, записи CTR-ACPKM-OMAC
+  tls.rs                TLS 1.2 с ГОСТ-шифрами (RFC 9189): handshake, TLSTREE, KEG, записи CTR-ACPKM-OMAC и CNT-IMIT
   pem.rs                PEM
   main.rs               CLI (clap)
 scripts/
@@ -409,8 +420,8 @@ scripts/
 - [x] CAdES-X Long/LT: complete-certificate-references, complete-revocation-references, certificate-values, revocation-values; использование встроенных данных в `cms verify`
 - [x] CAdES-X Type 1/2 и CAdES-A: метки времени escTimeStamp/certCRLTimestamp и archiveTimestampV2, проверка imprint в `cms verify`
 - [x] Фиксированный constant-time ECC-бэкенд: 8×64 бит, Montgomery-арифметика поля/порядка, безветвевые формулы Якоби, фиксированная лестница 256/512
-- [x] TLS 1.2 с ГОСТ-шифрами (RFC 9189): CTR-OMAC suites Кузнечик/Магма, TLSTREE, KEG, KExp15, EMS, Finished, клиентская аутентификация; векторы RFC 9189 и локальные client/server-тесты
-- [ ] TLS 1.3 (ГОСТ), TLS suite 0xC102 (CNT_IMIT), PKCS#11
+- [x] TLS 1.2 с ГОСТ-шифрами (RFC 9189): все три cipher suite (Кузнечик/Магма CTR-OMAC и 28147 CNT-IMIT), TLSTREE, KEG/KEG_28147, KExp15/KExp28147, EMS, Finished, клиентская аутентификация; векторы RFC 9189 (A.1 и A.2) и локальные client/server-тесты
+- [ ] TLS 1.3 (ГОСТ), PKCS#11
 
 **M3 — инфраструктура**
 CAdES-X/LT/A, ГОСТ TLS 1.2/1.3, PKCS#11 (Рутокен, JaCarta), ASiC, XMLDSig.

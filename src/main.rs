@@ -208,6 +208,9 @@ enum TlsCmd {
         /// Offer only TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC (0xC100)
         #[arg(long)]
         kuznyechik: bool,
+        /// Offer only TLS_GOSTR341112_256_WITH_28147_CNT_IMIT (0xC102)
+        #[arg(long)]
+        cnt_imit: bool,
         /// Print connection details to stderr
         #[arg(long)]
         verbose: bool,
@@ -2568,15 +2571,21 @@ fn run_tls(cmd: TlsCmd, password: Option<&str>) -> Result<(), String> {
             out,
             magma,
             kuznyechik,
+            cnt_imit,
             verbose,
         } => {
-            if magma && kuznyechik {
-                return Err("TLS: choose either --magma or --kuznyechik".into());
+            let chosen = magma as u8 + kuznyechik as u8 + cnt_imit as u8;
+            if chosen > 1 {
+                return Err(
+                    "TLS: choose at most one of --magma, --kuznyechik, --cnt-imit".into(),
+                );
             }
             let suites: Vec<tls::TlsSuite> = if magma {
                 vec![tls::TlsSuite::MagmaCtrOmac]
             } else if kuznyechik {
                 vec![tls::TlsSuite::KuznyechikCtrOmac]
+            } else if cnt_imit {
+                vec![tls::TlsSuite::CntImit28147]
             } else {
                 tls::TlsSuite::ALL.to_vec()
             };

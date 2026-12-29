@@ -371,6 +371,171 @@ impl Gost89Cfb {
     }
 }
 
+/// GOST 28147-89 counter (CNT) mode keystream with CryptoPro key meshing.
+/// The stream state is continuous across calls (used by TLS CNT_IMIT records).
+#[derive(Clone)]
+pub struct Gost89Cnt {
+    sbox: SubstBlock,
+    cipher: Gost89,
+    iv: [u8; 8],
+    gamma: [u8; 8],
+    num: usize,
+    count: usize,
+}
+
+fn cnt_inc(buf: &mut [u8; 8]) {
+    let g = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]).wrapping_add(0x0101_0101);
+    buf[0..4].copy_from_slice(&g.to_le_bytes());
+    let old = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let mut g = old.wrapping_add(0x0101_0104);
+    if old > g {
+        g = g.wrapping_add(1);
+    }
+    buf[4..8].copy_from_slice(&g.to_le_bytes());
+}
+
+impl Gost89Cnt {
+    pub fn new(sbox: SubstBlock, key: &[u8; 32], iv: [u8; 8]) -> Self {
+        Gost89Cnt {
+            sbox,
+            cipher: Gost89::new(&sbox, key),
+            iv,
+            gamma: [0u8; 8],
+            num: 0,
+            count: 0,
+        }
+    }
+
+    fn next_gamma(&mut self) -> [u8; 8] {
+        if self.count == 1024 {
+            let new_key = self.cipher.decrypt_ecb(&CRYPTOPRO_KEY_MESHING_KEY);
+            let new_key: [u8; 32] = new_key.try_into().unwrap();
+            self.cipher = Gost89::new(&self.sbox, &new_key);
+            self.iv = self.cipher.encrypt_block(&self.iv);
+        }
+        let mut buf1 = if self.count == 0 {
+            self.cipher.encrypt_block(&self.iv)
+        } else {
+            self.iv
+        };
+        cnt_inc(&mut buf1);
+        self.iv = buf1;
+        let gamma = self.cipher.encrypt_block(&buf1);
+        self.count = self.count % 1024 + 8;
+        gamma
+    }
+
+    /// XOR `data` with the continuous CNT keystream (encrypt == decrypt).
+    pub fn process(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0usize;
+        if self.num > 0 {
+            while self.num < 8 && i < data.len() {
+                out.push(self.gamma[self.num] ^ data[i]);
+                self.num += 1;
+                i += 1;
+            }
+            if self.num < 8 {
+                return out;
+            }
+            self.num = 0;
+        }
+        while i + 8 <= data.len() {
+            let gamma = self.next_gamma();
+            for j in 0..8 {
+                out.push(gamma[j] ^ data[i + j]);
+            }
+            i += 8;
+        }
+        if i < data.len() {
+            self.gamma = self.next_gamma();
+            let mut j = 0usize;
+            while i < data.len() {
+                out.push(self.gamma[j] ^ data[i]);
+                j += 1;
+                i += 1;
+            }
+            self.num = j;
+        }
+        out
+    }
+}
+
+/// Stateful GOST 28147-89 MAC (16-round imitovstavka) with CryptoPro key
+/// meshing, for the CNT_IMIT TLS cipher suite (RFC 9189 section 8.4).
+#[derive(Clone)]
+pub struct Gost89Mac {
+    sbox: SubstBlock,
+    cipher: Gost89,
+    state: [u8; 8],
+    pending: [u8; 8],
+    pending_len: usize,
+    count: usize,
+    total_len: usize,
+}
+
+impl Gost89Mac {
+    pub fn new(sbox: SubstBlock, key: &[u8; 32], iv: [u8; 8]) -> Self {
+        Gost89Mac {
+            sbox,
+            cipher: Gost89::new(&sbox, key),
+            state: iv,
+            pending: [0u8; 8],
+            pending_len: 0,
+            count: 0,
+            total_len: 0,
+        }
+    }
+
+    fn mesh(&mut self) {
+        // In MAC mode CryptoPro key meshing changes only the key; the current
+        // MAC state is kept (RFC 4357 meshing in CBC-MAC/imit mode).
+        let new_key = self.cipher.decrypt_ecb(&CRYPTOPRO_KEY_MESHING_KEY);
+        let new_key: [u8; 32] = new_key.try_into().unwrap();
+        self.cipher = Gost89::new(&self.sbox, &new_key);
+    }
+
+    fn process_block(&mut self, block: &[u8; 8]) {
+        if self.count == 1024 {
+            self.mesh();
+            self.count = 0;
+        }
+        self.cipher.mac_block(&mut self.state, block);
+        self.count += 8;
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        for &b in data {
+            self.total_len += 1;
+            self.pending[self.pending_len] = b;
+            self.pending_len += 1;
+            if self.pending_len == 8 {
+                let block = self.pending;
+                self.pending = [0u8; 8];
+                self.pending_len = 0;
+                self.process_block(&block);
+            }
+        }
+    }
+
+    /// MAC value (first 4 bytes) over the stream fed so far, zero-padding the
+    /// trailing partial block without mutating the live state.
+    pub fn mac4(&self) -> [u8; 4] {
+        let mut tmp = self.clone();
+        if tmp.pending_len > 0 {
+            let mut block = [0u8; 8];
+            block[..tmp.pending_len].copy_from_slice(&tmp.pending[..tmp.pending_len]);
+            tmp.pending = [0u8; 8];
+            tmp.pending_len = 0;
+            tmp.process_block(&block);
+        }
+        if tmp.total_len >= 1 && tmp.total_len <= 8 {
+            tmp.process_block(&[0u8; 8]);
+        }
+        [tmp.state[0], tmp.state[1], tmp.state[2], tmp.state[3]]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

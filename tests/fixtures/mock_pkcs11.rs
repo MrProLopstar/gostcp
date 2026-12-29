@@ -342,6 +342,25 @@ pub unsafe extern "C" fn C_Logout(_handle: Ul) -> Ul {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn C_SetPIN(
+    _handle: Ul,
+    old_pin: *mut u8,
+    old_len: Ul,
+    _new_pin: *mut u8,
+    _new_len: Ul,
+) -> Ul {
+    if old_pin.is_null() {
+        return 0x7;
+    }
+    let bytes = std::slice::from_raw_parts(old_pin, old_len as usize);
+    if bytes == b"1234" {
+        OK
+    } else {
+        CKR_PIN_INCORRECT
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn C_FindObjectsInit(
     _handle: Ul,
     template: *mut CkAttribute,
@@ -462,6 +481,23 @@ pub unsafe extern "C" fn C_GetAttributeValue(
         std::ptr::copy_nonoverlapping(val.as_ptr(), a.p_value as *mut u8, val.len());
         a.ul_value_len = val.len() as Ul;
     }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_CreateObject(
+    _handle: Ul,
+    _template: *mut CkAttribute,
+    _count: Ul,
+    out: *mut Ul,
+) -> Ul {
+    if !LOGGED_IN.load(Ordering::SeqCst) {
+        return CKR_USER_NOT_LOGGED_IN;
+    }
+    if out.is_null() {
+        return 0x7;
+    }
+    *out = 102;
     OK
 }
 

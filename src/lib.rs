@@ -11,6 +11,7 @@ pub mod cryptopro_keybag;
 pub mod ocsp;
 pub mod der;
 pub mod gost;
+pub mod gui;
 pub mod pbes2;
 pub mod pem;
 pub mod pkcs11;

@@ -91,6 +91,12 @@ enum Commands {
     /// Work with PKCS#11 tokens/HSMs (Rutoken, JaCarta, etc.)
     #[command(subcommand)]
     Pkcs11(Pkcs11Cmd),
+    /// Open the graphical interface for working with a PKCS#11 token
+    Ui {
+        /// Initial path to the PKCS#11 module (DLL/SO/dylib)
+        #[arg(long)]
+        module: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -870,6 +876,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Tsp(cmd) => run_tsp(cmd, pw),
         Commands::Tls(cmd) => run_tls(cmd, pw),
         Commands::Pkcs11(cmd) => run_pkcs11(cmd),
+        Commands::Ui { module } => gostcp::gui::run(module.map(|p| p.display().to_string())),
     }
 }
 

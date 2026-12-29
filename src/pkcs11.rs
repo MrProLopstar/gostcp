@@ -10,9 +10,100 @@ use std::ffi::c_void;
 use std::os::raw::c_ulong;
 use std::path::Path;
 
-use libloading::Library;
-
 use crate::x509::Certificate;
+
+/// Minimal dynamic library loader (written from scratch, no external crates).
+mod dynlib {
+    use std::ffi::{c_void, CString};
+    use std::path::Path;
+
+    #[cfg(windows)]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn dlopen(filename: *const i8, flag: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> i32;
+        fn dlerror() -> *const i8;
+    }
+
+    pub struct Library(*mut c_void);
+
+    impl Library {
+        pub fn new(path: &Path) -> Result<Self, String> {
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+                wide.push(0);
+                let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+                if h.is_null() {
+                    return Err(format!(
+                        "LoadLibraryW failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                Ok(Library(h))
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let c = CString::new(path.as_os_str().as_bytes())
+                    .map_err(|_| "path contains NUL byte".to_string())?;
+                let h = unsafe { dlopen(c.as_ptr(), 2 /* RTLD_NOW */) };
+                if h.is_null() {
+                    let msg = unsafe {
+                        let e = dlerror();
+                        if e.is_null() {
+                            "dlopen failed".to_string()
+                        } else {
+                            std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned()
+                        }
+                    };
+                    return Err(msg);
+                }
+                Ok(Library(h))
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                let _ = path;
+                Err("dynamic loading is not supported on this platform".into())
+            }
+        }
+
+        pub unsafe fn get<T: Copy>(&self, name: &str) -> Result<T, String> {
+            let c = CString::new(name).map_err(|_| "symbol contains NUL byte".to_string())?;
+            #[cfg(windows)]
+            let p = GetProcAddress(self.0, c.as_ptr() as *const u8);
+            #[cfg(unix)]
+            let p = dlsym(self.0, c.as_ptr());
+            if p.is_null() {
+                Err(format!("symbol {} not found", name))
+            } else {
+                Ok(std::mem::transmute_copy(&p))
+            }
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            unsafe {
+                FreeLibrary(self.0);
+            }
+            #[cfg(unix)]
+            unsafe {
+                dlclose(self.0);
+            }
+        }
+    }
+}
+
+use dynlib::Library;
 
 pub type CkByte = u8;
 pub type CkUlong = c_ulong;
@@ -46,10 +137,15 @@ pub const CKO_PRIVATE_KEY: CkObjectClass = 0x3;
 
 // Attributes
 const CKA_CLASS: CkAttributeType = 0x0;
+const CKA_TOKEN: CkAttributeType = 0x1;
+const CKA_PRIVATE: CkAttributeType = 0x2;
 const CKA_LABEL: CkAttributeType = 0x3;
 const CKA_VALUE: CkAttributeType = 0x11;
+const CKA_CERTIFICATE_TYPE: CkAttributeType = 0x80;
+const CKA_SUBJECT: CkAttributeType = 0x101;
 const CKA_ID: CkAttributeType = 0x102;
 const CKA_SIGN: CkAttributeType = 0x108;
+const CKC_X_509: CkUlong = 0x0;
 
 // User types
 const CKU_USER: CkUserType = 1;
@@ -248,6 +344,19 @@ type FnSign = unsafe extern "C" fn(
     *mut CkByte,
     *mut CkUlong,
 ) -> CkRv;
+type FnSetPin = unsafe extern "C" fn(
+    CkSessionHandle,
+    *mut CkByte,
+    CkUlong,
+    *mut CkByte,
+    CkUlong,
+) -> CkRv;
+type FnCreateObject = unsafe extern "C" fn(
+    CkSessionHandle,
+    *mut CkAttribute,
+    CkUlong,
+    *mut CkObjectHandle,
+) -> CkRv;
 
 #[derive(Clone, Debug, Default)]
 pub struct ModuleInfo {
@@ -401,10 +510,9 @@ fn mech_flags_text(flags: u64) -> String {
 }
 
 unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    let sym = lib
-        .get::<T>(name)
-        .map_err(|e| format!("PKCS#11: symbol {} not found: {}", String::from_utf8_lossy(name), e))?;
-    Ok(*sym)
+    let s = std::str::from_utf8(name).map_err(|_| "bad symbol name".to_string())?;
+    lib.get::<T>(s)
+        .map_err(|e| format!("PKCS#11: {}", e))
 }
 
 /// A loaded PKCS#11 module (library stays loaded while the module lives).
@@ -427,12 +535,14 @@ pub struct Module {
     c_get_attribute_value: FnGetAttributeValue,
     c_sign_init: FnSignInit,
     c_sign: FnSign,
+    c_set_pin: FnSetPin,
+    c_create_object: FnCreateObject,
     owns_init: bool,
 }
 
 impl Module {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let lib = unsafe { Library::new(path) }
+        let lib = Library::new(path)
             .map_err(|e| format!("PKCS#11: cannot load module {}: {}", path.display(), e))?;
         unsafe {
             let c_initialize: FnInitialize = load_sym(&lib, b"C_Initialize")?;
@@ -456,6 +566,8 @@ impl Module {
                 load_sym(&lib, b"C_GetAttributeValue")?;
             let c_sign_init: FnSignInit = load_sym(&lib, b"C_SignInit")?;
             let c_sign: FnSign = load_sym(&lib, b"C_Sign")?;
+            let c_set_pin: FnSetPin = load_sym(&lib, b"C_SetPIN")?;
+            let c_create_object: FnCreateObject = load_sym(&lib, b"C_CreateObject")?;
             let rv = c_initialize(std::ptr::null_mut());
             let owns_init = if rv == CKR_OK {
                 true
@@ -483,6 +595,8 @@ impl Module {
                 c_get_attribute_value,
                 c_sign_init,
                 c_sign,
+                c_set_pin,
+                c_create_object,
                 owns_init,
             })
         }
@@ -639,6 +753,43 @@ impl Module {
 
     pub fn open_session(&self, slot_id: u64, read_only: bool) -> Result<Session<'_>, String> {
         self.open_session_raw(slot_id as CkSlotId, read_only)
+    }
+
+    /// Create an X.509 certificate object on the token (requires a writable
+    /// token; `pin` is used to log in when non-empty).
+    pub fn import_certificate(
+        &self,
+        slot_id: u64,
+        pin: &str,
+        cert: &Certificate,
+        der: &[u8],
+        id: Option<&[u8]>,
+        label: Option<&str>,
+    ) -> Result<CkObjectHandle, String> {
+        Certificate::from_der(der)?;
+        let mut session = self.open_session(slot_id, false)?;
+        if !pin.is_empty() {
+            session.login_user(pin)?;
+        }
+        let mut template = vec![
+            Attribute::ulong(CKA_CLASS, CKO_CERTIFICATE),
+            Attribute::ulong(CKA_CERTIFICATE_TYPE, CKC_X_509),
+            Attribute::bool(CKA_TOKEN, true),
+            Attribute::bool(CKA_PRIVATE, false),
+            Attribute::bytes(CKA_VALUE, der),
+            Attribute::bytes(CKA_SUBJECT, &cert.subject.raw),
+        ];
+        if let Some(id) = id {
+            if !id.is_empty() {
+                template.push(Attribute::bytes(CKA_ID, id));
+            }
+        }
+        if let Some(label) = label {
+            if !label.is_empty() {
+                template.push(Attribute::bytes(CKA_LABEL, label.as_bytes()));
+            }
+        }
+        session.create_object(&template)
     }
 
     pub fn open_session_raw(
@@ -952,6 +1103,50 @@ impl<'a> Session<'a> {
     pub fn is_logged_in(&self) -> bool {
         self.logged_in
     }
+
+    /// Create an object on the token from the given attribute template.
+    pub fn create_object(&self, template: &[Attribute]) -> Result<CkObjectHandle, String> {
+        let mut attrs: Vec<CkAttribute> = template
+            .iter()
+            .map(|a| CkAttribute {
+                attr_type: a.typ,
+                p_value: a.value.as_ptr() as *mut c_void,
+                ul_value_len: a.value.len() as CkUlong,
+            })
+            .collect();
+        let mut handle: CkObjectHandle = 0;
+        let rv = unsafe {
+            (self.module.c_create_object)(
+                self.handle,
+                attrs.as_mut_ptr(),
+                attrs.len() as CkUlong,
+                &mut handle,
+            )
+        };
+        if rv == CKR_OK {
+            Ok(handle)
+        } else {
+            Err(format!("PKCS#11: C_CreateObject failed: {}", rv_name(rv)))
+        }
+    }
+
+    /// Change the user PIN (requires a read-write session).
+    pub fn set_pin(&self, old_pin: &str, new_pin: &str) -> Result<(), String> {
+        let rv = unsafe {
+            (self.module.c_set_pin)(
+                self.handle,
+                old_pin.as_ptr() as *mut CkByte,
+                old_pin.len() as CkUlong,
+                new_pin.as_ptr() as *mut CkByte,
+                new_pin.len() as CkUlong,
+            )
+        };
+        if rv == CKR_OK {
+            Ok(())
+        } else {
+            Err(format!("PKCS#11: C_SetPIN failed: {}", rv_name(rv)))
+        }
+    }
 }
 
 impl<'a> Drop for Session<'a> {
@@ -1088,6 +1283,19 @@ mod tests {
             .unwrap();
         assert_eq!(sig_hash.len(), 64);
         assert_eq!(&sig_hash[1..4], &[b'h', b'o', 5]);
+
+        // Import certificate (C_CreateObject) with the token's PIN.
+        let import_handle = module
+            .import_certificate(1, "1234", parsed, &cert_der, Some(&[1, 2]), Some("imported"))
+            .unwrap();
+        assert_eq!(import_handle, 102);
+        assert!(module
+            .import_certificate(1, "0000", parsed, &cert_der, Some(&[1, 2]), None)
+            .is_err());
+
+        // PIN change (C_SetPIN) with correct old PIN succeeds.
+        assert!(session.set_pin("1234", "5678").is_ok());
+        assert!(session.set_pin("0000", "5678").is_err());
 
         session.logout().unwrap();
         drop(session);

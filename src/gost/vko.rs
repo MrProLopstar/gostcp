@@ -27,7 +27,7 @@ pub fn vko_point(
         super::curve::Curve::P256Ed | super::curve::Curve::P512C => 4u32,
         _ => 1u32,
     };
-    let k = (BigUint::from(cofactor) * &u * &priv_key.d) % &prm.q;
+    let k = prm.q_mul(&prm.q_mul(&BigUint::from(cofactor), &u), &priv_key.d);
     let point = point_mul(&k, &peer.point, &prm);
     if point.infinity {
         return Err("VKO: shared point is at infinity".into());

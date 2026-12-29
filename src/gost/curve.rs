@@ -3,9 +3,11 @@
 //! Both supported curves are short Weierstrass curves `y^2 = x^3 + a*x + b`
 //! with `a = p - 3`.
 //!
-//! NOTE: arithmetic is implemented over `num-bigint` and is not constant-time.
-//! This is fine for a first interoperable release but must be replaced with a
-//! constant-time backend before high-assurance use.
+//! Field scalar multiplication uses a fixed-width constant-time backend:
+//! 8x64-bit limbs, Montgomery multiplication/reduction, branchless Jacobian
+//! point addition/doubling and a uniform double-and-add-always ladder with a
+//! fixed iteration count. `BigUint` is used only at the API boundary and for
+//! public (non-secret) parsing/conversion helpers.
 
 use num_bigint::{BigInt, BigUint};
 use num_traits::{One, Zero};
@@ -302,6 +304,245 @@ impl Curve {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fixed-width constant-time arithmetic (512-bit capacity, 8 x u64 limbs)
+// ---------------------------------------------------------------------------
+
+fn limbs_from_biguint(x: &BigUint) -> [u64; 8] {
+    let bytes = x.to_bytes_le();
+    assert!(bytes.len() <= 64, "integer exceeds 512 bits");
+    let mut out = [0u64; 8];
+    for i in 0..8 {
+        let mut v = 0u64;
+        for j in 0..8 {
+            let idx = i * 8 + j;
+            if idx < bytes.len() {
+                v |= (bytes[idx] as u64) << (j * 8);
+            }
+        }
+        out[i] = v;
+    }
+    out
+}
+
+fn biguint_from_limbs(l: &[u64; 8]) -> BigUint {
+    let mut bytes = [0u8; 64];
+    for i in 0..8 {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&l[i].to_le_bytes());
+    }
+    BigUint::from_bytes_le(&bytes)
+}
+
+/// Montgomery inverse of an odd u64 modulo 2^64 (Newton iteration).
+fn inv64(a: u64) -> u64 {
+    let mut x = 1u64;
+    for _ in 0..6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(x)));
+    }
+    x
+}
+
+/// Montgomery context for an odd modulus < 2^512 (R = 2^512).
+#[derive(Clone)]
+struct MontCtx {
+    modulus: BigUint,
+    m: [u64; 8],
+    n0: u64,
+    r2: [u64; 8],
+    one: [u64; 8],
+    exp: [u64; 8],
+}
+
+impl MontCtx {
+    fn new(modulus: &BigUint) -> Self {
+        let m = limbs_from_biguint(modulus);
+        let n0 = inv64(m[0]).wrapping_neg();
+        let r = BigUint::one() << 512usize;
+        let r_mod = &r % modulus;
+        let r2_big = (&r_mod * &r_mod) % modulus;
+        let r2 = limbs_from_biguint(&r2_big);
+        let one = limbs_from_biguint(&r_mod);
+        let exp = limbs_from_biguint(&(modulus - BigUint::from(2u32)));
+        MontCtx {
+            modulus: modulus.clone(),
+            m,
+            n0,
+            r2,
+            one,
+            exp,
+        }
+    }
+}
+
+/// Montgomery multiplication: `a * b * R^-1 mod m`. `a` may be any value
+/// below R, `b` must be below m; output is fully reduced below m.
+/// Fixed loop bounds, no secret-dependent branches.
+fn mont_mul(a: &[u64; 8], b: &[u64; 8], ctx: &MontCtx) -> [u64; 8] {
+    let mut t = [0u64; 17];
+    // Schoolbook product into t[0..16] (17th limb stays zero).
+    for i in 0..8 {
+        let mut carry: u128 = 0;
+        for j in 0..8 {
+            let cur = t[i + j] as u128 + (a[i] as u128) * (b[j] as u128) + carry;
+            t[i + j] = cur as u64;
+            carry = cur >> 64;
+        }
+        t[i + 8] = carry as u64;
+    }
+    // Montgomery reduction (SOS): for each limb, add q*m*2^(64i) so that
+    // t[i] becomes zero, propagating carries to the fixed top limb.
+    for i in 0..8 {
+        let q = t[i].wrapping_mul(ctx.n0);
+        let mut carry: u128 = 0;
+        for j in 0..8 {
+            let cur = t[i + j] as u128 + (q as u128) * (ctx.m[j] as u128) + carry;
+            t[i + j] = cur as u64;
+            carry = cur >> 64;
+        }
+        let mut c = carry as u64;
+        for k in (i + 8)..17 {
+            let cur = t[k] as u128 + c as u128;
+            t[k] = cur as u64;
+            c = (cur >> 64) as u64;
+        }
+    }
+    let mut r = [0u64; 8];
+    r.copy_from_slice(&t[8..16]);
+    let top = t[16];
+    // Conditional subtraction: choose r - m if top != 0 or r >= m.
+    let mut diff = [0u64; 8];
+    let mut borrow = 0u64;
+    for i in 0..8 {
+        let (d1, b1) = r[i].overflowing_sub(ctx.m[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        diff[i] = d2;
+        borrow = (b1 as u64) | (b2 as u64);
+    }
+    let top_bit = (top | top.wrapping_neg()) >> 63;
+    let cond = top_bit | (borrow ^ 1);
+    let mask = 0u64.wrapping_sub(cond);
+    let mut out = [0u64; 8];
+    for i in 0..8 {
+        out[i] = (r[i] & !mask) | (diff[i] & mask);
+    }
+    out
+}
+
+/// Field element in Montgomery form (value * R mod m), fully reduced.
+#[derive(Clone, Copy)]
+struct Fe([u64; 8]);
+
+impl Fe {
+    fn zero() -> Self {
+        Fe([0u64; 8])
+    }
+}
+
+fn fe_from_biguint(x: &BigUint, ctx: &MontCtx) -> Fe {
+    let bytes = x.to_bytes_le();
+    let l = if bytes.len() <= 64 {
+        limbs_from_biguint(x)
+    } else {
+        limbs_from_biguint(&(x % &ctx.modulus))
+    };
+    Fe(mont_mul(&l, &ctx.r2, ctx))
+}
+
+fn fe_to_biguint(a: Fe, ctx: &MontCtx) -> BigUint {
+    let one = [1u64, 0, 0, 0, 0, 0, 0, 0];
+    let l = mont_mul(&a.0, &one, ctx);
+    biguint_from_limbs(&l)
+}
+
+fn fe_add(a: Fe, b: Fe, ctx: &MontCtx) -> Fe {
+    let mut s = [0u64; 8];
+    let mut carry = 0u128;
+    for i in 0..8 {
+        let cur = a.0[i] as u128 + b.0[i] as u128 + carry;
+        s[i] = cur as u64;
+        carry = cur >> 64;
+    }
+    let top = carry as u64;
+    let mut diff = [0u64; 8];
+    let mut borrow = 0u64;
+    for i in 0..8 {
+        let (d1, b1) = s[i].overflowing_sub(ctx.m[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        diff[i] = d2;
+        borrow = (b1 as u64) | (b2 as u64);
+    }
+    let top_bit = (top | top.wrapping_neg()) >> 63;
+    let cond = top_bit | (borrow ^ 1);
+    let mask = 0u64.wrapping_sub(cond);
+    let mut out = [0u64; 8];
+    for i in 0..8 {
+        out[i] = (s[i] & !mask) | (diff[i] & mask);
+    }
+    Fe(out)
+}
+
+fn fe_sub(a: Fe, b: Fe, ctx: &MontCtx) -> Fe {
+    let mut diff = [0u64; 8];
+    let mut borrow = 0u64;
+    for i in 0..8 {
+        let (d1, b1) = a.0[i].overflowing_sub(b.0[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        diff[i] = d2;
+        borrow = (b1 as u64) | (b2 as u64);
+    }
+    let mask = 0u64.wrapping_sub(borrow);
+    let mut carry = 0u128;
+    for i in 0..8 {
+        let cur = diff[i] as u128 + ((ctx.m[i] & mask) as u128) + carry;
+        diff[i] = cur as u64;
+        carry = cur >> 64;
+    }
+    Fe(diff)
+}
+
+fn fe_mul(a: Fe, b: Fe, ctx: &MontCtx) -> Fe {
+    Fe(mont_mul(&a.0, &b.0, ctx))
+}
+
+fn fe_sq(a: Fe, ctx: &MontCtx) -> Fe {
+    fe_mul(a, a, ctx)
+}
+
+fn fe_double(a: Fe, ctx: &MontCtx) -> Fe {
+    fe_add(a, a, ctx)
+}
+
+fn fe_select(a: Fe, b: Fe, mask: u64) -> Fe {
+    let mut out = [0u64; 8];
+    for i in 0..8 {
+        out[i] = (a.0[i] & !mask) | (b.0[i] & mask);
+    }
+    Fe(out)
+}
+
+fn fe_is_zero_mask(a: Fe) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..8 {
+        acc |= a.0[i];
+    }
+    let nz = (acc | acc.wrapping_neg()) >> 63;
+    0u64.wrapping_sub(nz ^ 1)
+}
+
+/// Inversion via Fermat `a^(m-2)` with the fixed public exponent of `ctx`.
+fn fe_inv(a: Fe, ctx: &MontCtx) -> Fe {
+    let mut result = Fe(ctx.one);
+    let mut base = a;
+    for i in 0..512 {
+        let bit = (ctx.exp[i >> 6] >> (i & 63)) & 1;
+        let prod = fe_mul(result, base, ctx);
+        let mask = 0u64.wrapping_sub(bit);
+        result = fe_select(result, prod, mask);
+        base = fe_sq(base, ctx);
+    }
+    result
+}
+
 /// Curve domain parameters.
 pub struct Params {
     pub curve: Curve,
@@ -313,6 +554,8 @@ pub struct Params {
     pub gy: BigUint,
     /// coordinate size in bytes
     pub size: usize,
+    mont_p: MontCtx,
+    mont_q: MontCtx,
 }
 
 fn h(s: &str) -> BigUint {
@@ -324,12 +567,15 @@ impl Params {
     pub fn p256a() -> Self {
         // RFC 7836 / TC26 paramSetA in legacy Weierstrass form
         let p = h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD97");
+        let q = h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6C611070995AD10045841B09B761B893");
         Params {
             curve: Curve::P256A,
             a: &p - BigUint::from(3u32),
             b: h("A6"),
+            mont_p: MontCtx::new(&p),
+            mont_q: MontCtx::new(&q),
             p,
-            q: h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6C611070995AD10045841B09B761B893"),
+            q,
             gx: BigUint::one(),
             gy: h("8D91E471E0989CDA27DF505A453F2B7635294F2DDF23E3B122ACC99C9E9F1E14"),
             size: 32,
@@ -339,12 +585,16 @@ impl Params {
     /// CryptoPro-B curve (RFC 4357 param set B, also used by TC26 256-bit
     /// paramSetC and 2001 paramSetB).
     pub fn p256_b() -> Self {
+        let p = h("8000000000000000000000000000000000000000000000000000000000000C99");
+        let q = h("800000000000000000000000000000015F700CFFF1A624E5E497161BCC8A198F");
         Params {
             curve: Curve::P256C2012,
-            p: h("8000000000000000000000000000000000000000000000000000000000000C99"),
+            p: p.clone(),
             a: h("8000000000000000000000000000000000000000000000000000000000000C96"),
             b: h("3E1AF419A269A5F866A7D3C25C3DF80AE979259373FF2B182F49D4CE7E1BBC8B"),
-            q: h("800000000000000000000000000000015F700CFFF1A624E5E497161BCC8A198F"),
+            q: q.clone(),
+            mont_p: MontCtx::new(&p),
+            mont_q: MontCtx::new(&q),
             gx: BigUint::one(),
             gy: h("3FA8124359F96680B83D1C3EB2C070E5C545C9858D03ECFB744BF8D717717EFC"),
             size: 32,
@@ -355,12 +605,15 @@ impl Params {
     /// paramSetD and 2001 paramSetC).
     pub fn p256_c() -> Self {
         let p = h("9B9F605F5A858107AB1EC85E6B41C8AACF846E86789051D37998F7B9022D759B");
+        let q = h("9B9F605F5A858107AB1EC85E6B41C8AA582CA3511EDDFB74F02F3A6598980BB9");
         Params {
             curve: Curve::P256D2012,
             a: &p - BigUint::from(3u32),
             b: h("805A"),
+            mont_p: MontCtx::new(&p),
+            mont_q: MontCtx::new(&q),
             p,
-            q: h("9B9F605F5A858107AB1EC85E6B41C8AA582CA3511EDDFB74F02F3A6598980BB9"),
+            q,
             gx: BigUint::zero(),
             gy: h("41ECE55743711A8C3CBF3783CD08C0EE4D4DC440D4641A8F366E550DFDB3BB67"),
             size: 32,
@@ -370,14 +623,17 @@ impl Params {
     pub fn p512a() -> Self {
         let p = h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
                    FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFDC7");
+        let q = h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
+                   27E69532F48D89116FF22B8D4E0560609B4B38ABFAD2B85DCACDB1411F10B275");
         Params {
             curve: Curve::P512A,
             a: &p - BigUint::from(3u32),
             b: h("E8C2505DEDFC86DDC1BD0B2B6667F1DA34B82574761CB0E879BD081CFD0B6265\
                    EE3CB090F30D27614CB4574010DA90DD862EF9D4EBEE4761503190785A71C760"),
+            mont_p: MontCtx::new(&p),
+            mont_q: MontCtx::new(&q),
             p,
-            q: h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
-                   27E69532F48D89116FF22B8D4E0560609B4B38ABFAD2B85DCACDB1411F10B275"),
+            q,
             gx: BigUint::from(3u32),
             gy: h("7503CFE87A836AE3A61B8816E25450E6CE5E1C93ACF1ABC1778064FDCBEFA921\
                    DF1626BE4FD036E93D75E6A50E3A41E98028FE5FC235F5B889A589CB5215F2A4"),
@@ -387,12 +643,16 @@ impl Params {
 
     /// RFC 7836 id-tc26-gost-3410-2012-256-paramSetA in Weierstrass form.
     pub fn p256ed() -> Self {
+        let p = h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD97");
+        let q = h("400000000000000000000000000000000FD8CDDFC87B6635C115AF556C360C67");
         Params {
             curve: Curve::P256Ed,
-            p: h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD97"),
+            p: p.clone(),
             a: h("C2173F1513981673AF4892C23035A27CE25E2013BF95AA33B22C656F277E7335"),
             b: h("295F9BAE7428ED9CCC20E7C359A9D41A22FCCD9108E17BF7BA9337A6F8AE9513"),
-            q: h("400000000000000000000000000000000FD8CDDFC87B6635C115AF556C360C67"),
+            q: q.clone(),
+            mont_p: MontCtx::new(&p),
+            mont_q: MontCtx::new(&q),
             gx: h("91E38443A5E82C0D880923425712B2BB658B9196932E02C78B2582FE742DAA28"),
             gy: h("32879423AB1A0375895786C4BB46E9565FDE0B5344766740AF268ADB32322E5C"),
             size: 32,
@@ -400,16 +660,20 @@ impl Params {
     }
 
     pub fn p512b() -> Self {
+        let p = h("8000000000000000000000000000000000000000000000000000000000000000\
+                   000000000000000000000000000000000000000000000000000000000000006F");
+        let q = h("8000000000000000000000000000000000000000000000000000000000000001\
+                   49A1EC142565A545ACFDB77BD9D40CFA8B996712101BEA0EC6346C54374F25BD");
         Params {
             curve: Curve::P512B,
-            p: h("8000000000000000000000000000000000000000000000000000000000000000\
-                   000000000000000000000000000000000000000000000000000000000000006F"),
+            p: p.clone(),
             a: h("8000000000000000000000000000000000000000000000000000000000000000\
                    000000000000000000000000000000000000000000000000000000000000006C"),
             b: h("687D1B459DC841457E3E06CF6F5E2517B97C7D614AF138BCBF85DC806C4B289F\
                    3E965D2DB1416D217F8B276FAD1AB69C50F78BEE1FA3106EFB8CCBC7C5140116"),
-            q: h("8000000000000000000000000000000000000000000000000000000000000001\
-                   49A1EC142565A545ACFDB77BD9D40CFA8B996712101BEA0EC6346C54374F25BD"),
+            q: q.clone(),
+            mont_p: MontCtx::new(&p),
+            mont_q: MontCtx::new(&q),
             gx: BigUint::from(2u32),
             gy: h("1A8F7EDA389B094C2C071E3647A8940F3C123B697578C213BE6DD9E6C8EC7335\
                    DCB228FD1EDF4A39152CBCAAF8C0398828041055F94CEEEC7E21340780FE41BD"),
@@ -419,16 +683,20 @@ impl Params {
 
     /// RFC 7836 id-tc26-gost-3410-2012-512-paramSetC in Weierstrass form.
     pub fn p512c() -> Self {
+        let p = h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
+                   FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFDC7");
+        let q = h("3FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
+                   C98CDBA46506AB004C33A9FF5147502CC8EDA9E7A769A12694623CEF47F023ED");
         Params {
             curve: Curve::P512C,
-            p: h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
-                   FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFDC7"),
+            p: p.clone(),
             a: h("DC9203E514A721875485A529D2C722FB187BC8980EB866644DE41C68E1430645\
                    46E861C0E2C9EDD92ADE71F46FCF50FF2AD97F951FDA9F2A2EB6546F39689BD3"),
             b: h("B4C4EE28CEBC6C2C8AC12952CF37F16AC7EFB6A9F69F4B57FFDA2E4F0DE5ADE0\
                    38CBC2FFF719D2C18DE0284B8BFEF3B52B8CC7A5F5BF0A3C8D2319A5312557E1"),
-            q: h("3FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\
-                   C98CDBA46506AB004C33A9FF5147502CC8EDA9E7A769A12694623CEF47F023ED"),
+            q: q.clone(),
+            mont_p: MontCtx::new(&p),
+            mont_q: MontCtx::new(&q),
             gx: h("E2E31EDFC23DE7BDEBE241CE593EF5DE2295B7A9CBAEF021D385F7074CEA043A\
                    A27272A7AE602BF2A7B9033DB9ED3610C6FB85487EAE97AAC5BC7928C1950148"),
             gy: h("F5CE40D95B5EB899ABBCCFF5911CB8577939804D6527378B8C108C3D2090FF9B\
@@ -438,29 +706,57 @@ impl Params {
     }
 
     pub fn add(&self, a: &BigUint, b: &BigUint) -> BigUint {
-        (a + b) % &self.p
+        let fa = fe_from_biguint(a, &self.mont_p);
+        let fb = fe_from_biguint(b, &self.mont_p);
+        fe_to_biguint(fe_add(fa, fb, &self.mont_p), &self.mont_p)
     }
 
     pub fn sub(&self, a: &BigUint, b: &BigUint) -> BigUint {
-        (a + &self.p - (b % &self.p)) % &self.p
+        let fa = fe_from_biguint(a, &self.mont_p);
+        let fb = fe_from_biguint(b, &self.mont_p);
+        fe_to_biguint(fe_sub(fa, fb, &self.mont_p), &self.mont_p)
     }
 
     pub fn mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
-        (a * b) % &self.p
+        let fa = fe_from_biguint(a, &self.mont_p);
+        let fb = fe_from_biguint(b, &self.mont_p);
+        fe_to_biguint(fe_mul(fa, fb, &self.mont_p), &self.mont_p)
     }
 
     pub fn sq(&self, a: &BigUint) -> BigUint {
-        (a * a) % &self.p
+        let fa = fe_from_biguint(a, &self.mont_p);
+        fe_to_biguint(fe_sq(fa, &self.mont_p), &self.mont_p)
     }
 
     pub fn inv(&self, a: &BigUint) -> Option<BigUint> {
-        if a.is_zero() {
+        let fa = fe_from_biguint(a, &self.mont_p);
+        if fe_is_zero_mask(fa) == u64::MAX {
             return None;
         }
-        // Fermat inversion a^(p-2) mod p: fixed public exponent, no
-        // value-dependent Euclid iteration count.
-        let exp = &self.p - BigUint::from(2u32);
-        Some(pow_mod(&(a % &self.p), &exp, &self.p))
+        Some(fe_to_biguint(fe_inv(fa, &self.mont_p), &self.mont_p))
+    }
+
+    /// Scalar multiplication modulo the group order `q` (Montgomery, fixed width).
+    pub fn q_mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        let fa = fe_from_biguint(a, &self.mont_q);
+        let fb = fe_from_biguint(b, &self.mont_q);
+        fe_to_biguint(fe_mul(fa, fb, &self.mont_q), &self.mont_q)
+    }
+
+    /// Scalar addition modulo the group order `q` (fixed width).
+    pub fn q_add(&self, a: &BigUint, b: &BigUint) -> BigUint {
+        let fa = fe_from_biguint(a, &self.mont_q);
+        let fb = fe_from_biguint(b, &self.mont_q);
+        fe_to_biguint(fe_add(fa, fb, &self.mont_q), &self.mont_q)
+    }
+
+    /// Scalar inversion modulo `q` via Fermat `a^(q-2)` (fixed width).
+    pub fn q_inv(&self, a: &BigUint) -> Option<BigUint> {
+        let fa = fe_from_biguint(a, &self.mont_q);
+        if fe_is_zero_mask(fa) == u64::MAX {
+            return None;
+        }
+        Some(fe_to_biguint(fe_inv(fa, &self.mont_q), &self.mont_q))
     }
 
     fn generator(&self) -> Point {
@@ -496,10 +792,11 @@ impl Point {
         if self.x >= prm.p || self.y >= prm.p {
             return false;
         }
-        let lhs = prm.sq(&self.y);
-        let rhs = (prm.mul(&prm.sq(&self.x), &self.x) + prm.mul(&prm.a, &self.x) + &prm.b)
-            % &prm.p;
-        lhs == rhs
+        let x2 = prm.sq(&self.x);
+        let x3 = prm.mul(&x2, &self.x);
+        let ax = prm.mul(&prm.a, &self.x);
+        let rhs = prm.add(&prm.add(&x3, &ax), &prm.b);
+        prm.sq(&self.y) == rhs
     }
 
     /// x || y, each little-endian, zero-padded to `size` bytes (CryptoPro rules).
@@ -534,200 +831,158 @@ impl Point {
 // Jacobian coordinates
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct Jac {
-    x: BigUint,
-    y: BigUint,
-    z: BigUint,
-    inf: bool,
+    x: Fe,
+    y: Fe,
+    z: Fe,
 }
 
 impl Jac {
     fn infinity() -> Self {
         Jac {
-            x: BigUint::zero(),
-            y: BigUint::zero(),
-            z: BigUint::zero(),
-            inf: true,
+            x: Fe::zero(),
+            y: Fe::zero(),
+            z: Fe::zero(),
         }
     }
 
-    fn from_affine(p: &Point) -> Self {
+    fn from_affine(p: &Point, ctx: &MontCtx) -> Self {
         if p.infinity {
             Jac::infinity()
         } else {
             Jac {
-                x: p.x.clone(),
-                y: p.y.clone(),
-                z: BigUint::one(),
-                inf: false,
+                x: fe_from_biguint(&p.x, ctx),
+                y: fe_from_biguint(&p.y, ctx),
+                z: Fe(ctx.one),
             }
         }
     }
 
-    fn to_affine(self, prm: &Params) -> Point {
-        if self.inf || self.z.is_zero() {
-            return Point::infinity();
-        }
-        let zinv = match prm.inv(&self.z) {
-            Some(v) => v,
-            None => return Point::infinity(),
-        };
-        let zinv2 = prm.sq(&zinv);
-        let zinv3 = prm.mul(&zinv2, &zinv);
+    fn to_affine(self, ctx: &MontCtx) -> Point {
+        let zinv = fe_inv(self.z, ctx);
+        let zinv2 = fe_sq(zinv, ctx);
+        let zinv3 = fe_mul(zinv2, zinv, ctx);
+        let x = fe_mul(self.x, zinv2, ctx);
+        let y = fe_mul(self.y, zinv3, ctx);
+        let inf_mask = fe_is_zero_mask(self.z);
+        let zero = Fe::zero();
+        let x = fe_select(x, zero, inf_mask);
+        let y = fe_select(y, zero, inf_mask);
         Point {
-            x: prm.mul(&self.x, &zinv2),
-            y: prm.mul(&self.y, &zinv3),
-            infinity: false,
+            x: fe_to_biguint(x, ctx),
+            y: fe_to_biguint(y, ctx),
+            infinity: inf_mask != 0,
         }
     }
 }
 
-fn jac_double(p: &Jac, prm: &Params) -> Jac {
-    if p.inf || p.y.is_zero() {
-        return Jac::infinity();
-    }
-    let xx = prm.sq(&p.x);
-    let yy = prm.sq(&p.y);
-    let yyyy = prm.sq(&yy);
-    let zz = prm.sq(&p.z);
-    let s = prm.mul(&prm.mul(&p.x, &yy), &BigUint::from(4u32));
-    // M = 3*XX + a*ZZ^2
-    let three_xx = prm.mul(&xx, &BigUint::from(3u32));
-    let zzzz = prm.sq(&zz);
-    let m = prm.add(&three_xx, &prm.mul(&prm.a, &zzzz));
-    let m2 = prm.sq(&m);
-    let two_s = prm.mul(&s, &BigUint::from(2u32));
-    let x3 = prm.sub(&m2, &two_s);
-    let eight_yyyy = prm.mul(&yyyy, &BigUint::from(8u32));
-    let y3 = prm.sub(&prm.mul(&m, &prm.sub(&s, &x3)), &eight_yyyy);
-    let z3 = prm.mul(&prm.mul(&p.y, &p.z), &BigUint::from(2u32));
+fn select_jac(a: Jac, b: Jac, mask: u64) -> Jac {
     Jac {
-        x: x3,
-        y: y3,
-        z: z3,
-        inf: false,
+        x: fe_select(a.x, b.x, mask),
+        y: fe_select(a.y, b.y, mask),
+        z: fe_select(a.z, b.z, mask),
     }
 }
 
-fn jac_add(p: &Jac, q: &Jac, prm: &Params) -> Jac {
-    if p.inf {
-        return Jac {
-            x: q.x.clone(),
-            y: q.y.clone(),
-            z: q.z.clone(),
-            inf: q.inf,
-        };
-    }
-    if q.inf {
-        return Jac {
-            x: p.x.clone(),
-            y: p.y.clone(),
-            z: p.z.clone(),
-            inf: p.inf,
-        };
-    }
-    let z1z1 = prm.sq(&p.z);
-    let z2z2 = prm.sq(&q.z);
-    let u1 = prm.mul(&p.x, &z2z2);
-    let u2 = prm.mul(&q.x, &z1z1);
-    let z1z1z1 = prm.mul(&z1z1, &p.z);
-    let z2z2z2 = prm.mul(&z2z2, &q.z);
-    let s1 = prm.mul(&p.y, &z2z2z2);
-    let s2 = prm.mul(&q.y, &z1z1z1);
-    if u1 == u2 {
-        if s1 == s2 {
-            return jac_double(p, prm);
-        }
-        return Jac::infinity();
-    }
-    let hh = prm.sub(&u2, &u1);
-    let r = prm.sub(&s2, &s1);
-    let h2 = prm.sq(&hh);
-    let h3 = prm.mul(&hh, &h2);
-    let u1h2 = prm.mul(&u1, &h2);
-    let two_u1h2 = prm.mul(&u1h2, &BigUint::from(2u32));
-    let x3 = prm.sub(&prm.sub(&prm.sq(&r), &h3), &two_u1h2);
-    let y3 = prm.sub(
-        &prm.mul(&r, &prm.sub(&u1h2, &x3)),
-        &prm.mul(&s1, &h3),
+/// Branchless Jacobian doubling (z = 0 represents infinity).
+fn jac_double(p: &Jac, ctx: &MontCtx, a_fe: Fe) -> Jac {
+    let xx = fe_sq(p.x, ctx);
+    let yy = fe_sq(p.y, ctx);
+    let yyyy = fe_sq(yy, ctx);
+    let zz = fe_sq(p.z, ctx);
+    let s = fe_double(fe_double(fe_mul(p.x, yy, ctx), ctx), ctx);
+    let three_xx = fe_add(fe_double(xx, ctx), xx, ctx);
+    let zzzz = fe_sq(zz, ctx);
+    let m = fe_add(three_xx, fe_mul(a_fe, zzzz, ctx), ctx);
+    let m2 = fe_sq(m, ctx);
+    let x3 = fe_sub(m2, fe_double(s, ctx), ctx);
+    let eight_yyyy = fe_double(fe_double(fe_double(yyyy, ctx), ctx), ctx);
+    let y3 = fe_sub(
+        fe_mul(m, fe_sub(s, x3, ctx), ctx),
+        eight_yyyy,
+        ctx,
     );
-    let z3 = prm.mul(&prm.mul(&p.z, &q.z), &hh);
+    let z3 = fe_double(fe_mul(p.y, p.z, ctx), ctx);
     Jac {
         x: x3,
         y: y3,
         z: z3,
-        inf: false,
     }
 }
 
-/// `a^e mod m` with a fixed public exponent `e` (branch only on public
-/// exponent bits).
-fn pow_mod(a: &BigUint, e: &BigUint, m: &BigUint) -> BigUint {
-    let mut result = BigUint::one();
-    let mut base = a % m;
-    let bits = e.bits();
-    for i in 0..bits {
-        if e.bit(i) {
-            result = (&result * &base) % m;
-        }
-        base = (&base * &base) % m;
-    }
-    result
+/// Branchless complete Jacobian addition: handles infinity and P == Q by
+/// computing the generic sum and the doubling and selecting with masks.
+fn jac_add(p: &Jac, q: &Jac, ctx: &MontCtx, a_fe: Fe) -> Jac {
+    let z1z1 = fe_sq(p.z, ctx);
+    let z2z2 = fe_sq(q.z, ctx);
+    let u1 = fe_mul(p.x, z2z2, ctx);
+    let u2 = fe_mul(q.x, z1z1, ctx);
+    let z1z1z1 = fe_mul(z1z1, p.z, ctx);
+    let z2z2z2 = fe_mul(z2z2, q.z, ctx);
+    let s1 = fe_mul(p.y, z2z2z2, ctx);
+    let s2 = fe_mul(q.y, z1z1z1, ctx);
+    let h = fe_sub(u2, u1, ctx);
+    let r = fe_sub(s2, s1, ctx);
+    let h2 = fe_sq(h, ctx);
+    let h3 = fe_mul(h, h2, ctx);
+    let u1h2 = fe_mul(u1, h2, ctx);
+    let x3 = fe_sub(
+        fe_sub(fe_sq(r, ctx), h3, ctx),
+        fe_double(u1h2, ctx),
+        ctx,
+    );
+    let y3 = fe_sub(
+        fe_mul(r, fe_sub(u1h2, x3, ctx), ctx),
+        fe_mul(s1, h3, ctx),
+        ctx,
+    );
+    let z3 = fe_mul(fe_mul(p.z, q.z, ctx), h, ctx);
+    let add = Jac {
+        x: x3,
+        y: y3,
+        z: z3,
+    };
+    let dbl = jac_double(p, ctx, a_fe);
+    let same = fe_is_zero_mask(h) & fe_is_zero_mask(r);
+    let res = select_jac(add, dbl, same);
+    let pinf = fe_is_zero_mask(p.z);
+    let qinf = fe_is_zero_mask(q.z);
+    let res = select_jac(res, *q, pinf);
+    select_jac(res, *p, qinf)
 }
 
-/// Constant-time-ish conditional select between two field elements (fixed
-/// byte length, mask-generated XOR).
-fn cselect(a: &BigUint, b: &BigUint, bit: bool, len: usize) -> BigUint {
-    let ab = a.to_bytes_le();
-    let bb = b.to_bytes_le();
-    let mask = 0u8.wrapping_sub(bit as u8);
-    let mut out = vec![0u8; len];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let x = ab.get(i).copied().unwrap_or(0);
-        let y = bb.get(i).copied().unwrap_or(0);
-        *slot = x ^ ((x ^ y) & mask);
-    }
-    BigUint::from_bytes_le(&out)
-}
-
-fn cselect_jac(a: &Jac, b: &Jac, bit: bool, prm: &Params) -> Jac {
-    let len = prm.size;
-    let inf = (a.inf & !bit) | (b.inf & bit);
-    Jac {
-        x: cselect(&a.x, &b.x, bit, len),
-        y: cselect(&a.y, &b.y, bit, len),
-        z: cselect(&a.z, &b.z, bit, len),
-        inf,
-    }
-}
-
-/// Scalar multiplication `k * P` using a uniform double-and-add-always
-/// (Montgomery-style) ladder: every scalar bit performs one addition and two
-/// doublings, and the result is chosen with a branchless mask select.
-/// Field arithmetic itself uses `num-bigint` (not formally constant-time).
+/// Scalar multiplication `k * P` using a uniform double-and-add-always ladder
+/// with a fixed number of iterations (256 bits for 256-bit curves, 512 bits
+/// for 512-bit curves). Every iteration performs one branchless addition and
+/// two branchless doublings over fixed-width Montgomery field arithmetic.
 pub fn point_mul(k: &BigUint, p: &Point, prm: &Params) -> Point {
-    if p.infinity || k.is_zero() {
+    if p.infinity {
         return Point::infinity();
     }
-    let kq = k % &prm.q;
-    if kq.is_zero() {
-        return Point::infinity();
-    }
-    let bits = kq.bits();
+    let ctx = &prm.mont_p;
+    let kb = k.to_bytes_le();
+    let scalar = if kb.len() <= prm.size {
+        limbs_from_biguint(k)
+    } else {
+        limbs_from_biguint(&(k % &prm.q))
+    };
+    let bits = prm.size * 8;
+    let a_fe = fe_from_biguint(&prm.a, ctx);
     let mut r0 = Jac::infinity();
-    let mut r1 = Jac::from_affine(p);
+    let mut r1 = Jac::from_affine(p, ctx);
     for i in (0..bits).rev() {
-        let bit = kq.bit(i);
-        let sum = jac_add(&r0, &r1, prm);
-        let dbl0 = jac_double(&r0, prm);
-        let dbl1 = jac_double(&r1, prm);
-        // bit 0: (R0, R1) = (2*R0, R0+R1); bit 1: (R0+R1, 2*R1)
-        let new_r0 = cselect_jac(&dbl0, &sum, bit, prm);
-        let new_r1 = cselect_jac(&sum, &dbl1, bit, prm);
-        r0 = new_r0;
-        r1 = new_r1;
+        let bit = (scalar[i >> 6] >> (i & 63)) & 1;
+        let mask = 0u64.wrapping_sub(bit);
+        let sum = jac_add(&r0, &r1, ctx, a_fe);
+        let d0 = jac_double(&r0, ctx, a_fe);
+        let d1 = jac_double(&r1, ctx, a_fe);
+        let n0 = select_jac(d0, sum, mask);
+        let n1 = select_jac(sum, d1, mask);
+        r0 = n0;
+        r1 = n1;
     }
-    r0.to_affine(prm)
+    r0.to_affine(ctx)
 }
 
 /// `k1 * P1 + k2 * P2`.
@@ -740,8 +995,15 @@ pub fn point_mul_two(
 ) -> Point {
     let a = point_mul(k1, p1, prm);
     let b = point_mul(k2, p2, prm);
-    let j = jac_add(&Jac::from_affine(&a), &Jac::from_affine(&b), prm);
-    j.to_affine(prm)
+    let ctx = &prm.mont_p;
+    let a_fe = fe_from_biguint(&prm.a, ctx);
+    let j = jac_add(
+        &Jac::from_affine(&a, ctx),
+        &Jac::from_affine(&b, ctx),
+        ctx,
+        a_fe,
+    );
+    j.to_affine(ctx)
 }
 
 pub fn generator_mul(k: &BigUint, prm: &Params) -> Point {
@@ -803,6 +1065,75 @@ mod tests {
             let bytes = p.to_bytes_le(prm.size);
             let p2 = Point::from_bytes_le(&bytes).unwrap();
             assert_eq!(p, p2);
+        }
+    }
+
+    #[test]
+    fn field_ops_match_biguint_all_curves() {
+        for c in Curve::ALL {
+            let prm = c.params();
+            let mut va = BigUint::from(0x1234_5678_9abc_def0u64);
+            let mut vb = BigUint::from(0x0fed_cba9_8765_4321u64);
+            for i in 0..20u32 {
+                va = (&va * &va + BigUint::from(i + 7)) % &prm.p;
+                vb = (&vb * &vb + BigUint::from(i + 11)) % &prm.p;
+                assert_eq!(prm.add(&va, &vb), (&va + &vb) % &prm.p, "add {:?}", c);
+                assert_eq!(
+                    prm.sub(&va, &vb),
+                    (&va + &prm.p - (&vb % &prm.p)) % &prm.p,
+                    "sub {:?}",
+                    c
+                );
+                assert_eq!(prm.mul(&va, &vb), (&va * &vb) % &prm.p, "mul {:?}", c);
+                assert_eq!(prm.sq(&va), (&va * &va) % &prm.p, "sq {:?}", c);
+            }
+            // Inversion and Fermat power.
+            let a = (&prm.p - BigUint::from(12345u32)) % &prm.p;
+            let inv = prm.inv(&a).unwrap();
+            assert_eq!(prm.mul(&a, &inv), BigUint::one(), "inv {:?}", c);
+            assert!(prm.inv(&BigUint::zero()).is_none(), "inv zero {:?}", c);
+            // Values >= p are reduced correctly.
+            let big = &prm.p + BigUint::from(17u32);
+            assert_eq!(prm.mul(&big, &a), prm.mul(&BigUint::from(17u32), &a));
+            // Scalar arithmetic modulo q.
+            let sa = (&prm.q - BigUint::from(3u32)) % &prm.q;
+            let sb = (&prm.q - BigUint::from(5u32)) % &prm.q;
+            assert_eq!(prm.q_mul(&sa, &sb), (&sa * &sb) % &prm.q, "q_mul {:?}", c);
+            assert_eq!(
+                prm.q_add(&sa, &sb),
+                ((&sa + &sb) % &prm.q),
+                "q_add {:?}",
+                c
+            );
+        }
+    }
+
+    #[test]
+    fn point_mul_edge_cases_all_curves() {
+        for c in Curve::ALL {
+            let prm = c.params();
+            let g = prm.generator();
+            assert!(point_mul(&BigUint::zero(), &g, &prm).infinity);
+            assert!(point_mul(&prm.q, &g, &prm).infinity);
+            let g1 = point_mul(&(&prm.q + BigUint::one()), &g, &prm);
+            assert_eq!(g1, g, "q+1 -> G {:?}", c);
+            let g2 = point_mul(&BigUint::from(2u32), &g, &prm);
+            let sum = point_mul_two(&BigUint::one(), &g, &BigUint::one(), &g, &prm);
+            assert_eq!(g2, sum, "2G via add {:?}", c);
+            let neg = Point {
+                x: g.x.clone(),
+                y: (&prm.p - &g.y) % &prm.p,
+                infinity: false,
+            };
+            assert!(
+                point_mul_two(&BigUint::one(), &g, &BigUint::one(), &neg, &prm).infinity,
+                "G + (-G) = O {:?}",
+                c
+            );
+            let g3 = point_mul(&BigUint::from(3u32), &g, &prm);
+            let g2_plus_g = point_mul_two(&BigUint::from(2u32), &g, &BigUint::one(), &g, &prm);
+            assert_eq!(g3, g2_plus_g, "3G {:?}", c);
+            assert!(point_mul(&BigUint::one(), &Point::infinity(), &prm).infinity);
         }
     }
 

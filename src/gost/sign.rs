@@ -6,7 +6,7 @@
 //! * signature: `s_be || r_be`, `2*size` bytes;
 //! * digest is interpreted as a little-endian integer.
 
-use super::curve::{generator_mul, mod_inv, point_mul_two, Curve, Params, Point};
+use super::curve::{generator_mul, point_mul_two, Curve, Params, Point};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
@@ -30,13 +30,17 @@ pub fn int_to_le_padded(n: &BigUint, size: usize) -> Vec<u8> {
 }
 
 fn random_scalar(q: &BigUint) -> Result<BigUint, String> {
-    let nbytes = ((q.bits() + 7) / 8) as usize + 16;
-    let range = q - BigUint::one();
+    let bits = q.bits() as usize;
+    let nbytes = (bits + 7) / 8;
+    let excess = nbytes * 8 - bits;
     loop {
         let mut buf = vec![0u8; nbytes];
         getrandom::fill(&mut buf).map_err(|e| format!("RNG error: {}", e))?;
-        let x = BigUint::from_bytes_le(&buf) % &range + BigUint::one();
-        if x < *q {
+        if excess > 0 {
+            buf[nbytes - 1] &= 0xFFu8 >> excess;
+        }
+        let x = BigUint::from_bytes_le(&buf);
+        if !x.is_zero() && x < *q {
             return Ok(x);
         }
     }
@@ -109,7 +113,7 @@ impl PrivateKey {
             if r.is_zero() {
                 continue;
             }
-            let s = (&r * &self.d + &k * &e) % &prm.q;
+            let s = prm.q_add(&prm.q_mul(&r, &self.d), &prm.q_mul(&k, &e));
             if s.is_zero() {
                 continue;
             }
@@ -172,12 +176,12 @@ impl PublicKey {
         if e.is_zero() {
             e = BigUint::one();
         }
-        let v = match mod_inv(&e, &prm.q) {
+        let v = match prm.q_inv(&e) {
             Some(v) => v,
             None => return Ok(false),
         };
-        let z1 = (&s * &v) % &prm.q;
-        let z2 = ((&prm.q - &r) * &v) % &prm.q;
+        let z1 = prm.q_mul(&s, &v);
+        let z2 = prm.q_mul(&(&prm.q - &r), &v);
         let g = Point {
             x: prm.gx.clone(),
             y: prm.gy.clone(),

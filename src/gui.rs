@@ -579,6 +579,7 @@ mod win {
         cp_loaded: Option<cpstore::Carrier>,
         cp_detached: bool,
         status: Option<(MsgKind, String)>,
+        status_tab: Tab,
         pin_status: Option<(MsgKind, String)>,
         pin_dialog_status: Option<(MsgKind, String)>,
         controls: Controls,
@@ -652,6 +653,7 @@ mod win {
                 cp_loaded: None,
                 cp_detached: false,
                 status: None,
+                status_tab: Tab::General,
                 pin_status: None,
                 pin_dialog_status: None,
                 controls: Controls {
@@ -763,12 +765,12 @@ mod win {
             );
             self.controls.tab_ops = self.ctrl(
                 "BUTTON",
-                "Операции",
+                "Операции PKCS#11",
                 btn_style,
                 0,
                 134,
                 44,
-                108,
+                150,
                 28,
                 ID_TAB_OPS,
                 self.fonts.ui,
@@ -778,9 +780,9 @@ mod win {
                 "КриптоПро",
                 btn_style,
                 0,
-                248,
+                292,
                 44,
-                150,
+                140,
                 28,
                 ID_TAB_CP,
                 self.fonts.ui,
@@ -1239,6 +1241,7 @@ mod win {
 
         fn set_status(&mut self, kind: MsgKind, msg: impl Into<String>) {
             self.status = Some((kind, msg.into()));
+            self.status_tab = self.tab;
         }
 
         fn selected_slot_info(&self) -> Option<SlotInfo> {
@@ -1298,6 +1301,21 @@ mod win {
                         self.set_status(
                             MsgKind::Info,
                             "Диск: контейнеры не найдены; нажмите «Папка…» и укажите папку с контейнерами",
+                        );
+                    } else if carrier == cpstore::Carrier::Registry && n == 0 {
+                        self.set_status(
+                            MsgKind::Info,
+                            "Реестр: контейнеры не найдены (ветка Crypto Pro\\Settings\\Users\\<SID>\\Keys)",
+                        );
+                    } else if carrier == cpstore::Carrier::Token
+                        && self.cp_entries.iter().any(|e| e.key_error.is_some())
+                    {
+                        self.set_status(
+                            MsgKind::Info,
+                            format!(
+                                "Токен: найдено контейнеров: {}; для ключей укажите PIN токена и нажмите «Обновить»",
+                                n
+                            ),
                         );
                     } else {
                         self.set_status(
@@ -2272,7 +2290,7 @@ mod win {
         );
 
         // Group 2: certificates
-        paint_group(hdc, st, 14, 170, 712, 218, "Сертификаты в контейнере");
+        paint_group(hdc, st, 14, 170, 712, 218, "Сертификаты PKCS#11");
         if let Some(i) = st.selected_cert {
             if let Some(c) = st.certs.get(i) {
                 let mut lines = Vec::new();
@@ -2321,9 +2339,9 @@ mod win {
             );
         } else {
             let msg = if st.certs_loaded {
-                "Сертификаты на токене не найдены"
+                "PKCS#11-сертификаты на токене не найдены.\r\nСертификаты контейнеров КриптоПро — на вкладке «КриптоПро»."
             } else {
-                "Нажмите «Посмотреть сертификаты» (при необходимости укажите PIN ниже)"
+                "Нажмите «Посмотреть сертификаты» (при необходимости укажите PIN ниже).\r\nСертификаты контейнеров КриптоПро — на вкладке «КриптоПро»."
             };
             text_draw(
                 hdc,
@@ -2332,10 +2350,10 @@ mod win {
                 28,
                 318,
                 684,
-                20,
+                44,
                 st.fonts.small,
                 C_MUTED,
-                DT_LEFT | DT_SINGLELINE,
+                DT_LEFT | DT_WORDBREAK,
             );
         }
 
@@ -2632,7 +2650,7 @@ mod win {
         // Status bar
         fill_color(hdc, st.dpi, 14, 620, 712, 1, C_LINE);
         match &st.status {
-            Some((kind, msg)) => {
+            Some((kind, msg)) if st.status_tab == st.tab => {
                 let color = status_color(*kind);
                 text_draw(
                     hdc,
@@ -2647,7 +2665,7 @@ mod win {
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
             }
-            None => text_draw(
+            _ => text_draw(
                 hdc,
                 st,
                 "Готово",

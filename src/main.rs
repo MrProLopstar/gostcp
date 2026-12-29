@@ -421,6 +421,9 @@ enum CmsCmd {
         /// Recipient certificate (PEM or DER); repeat for multiple recipients
         #[arg(long, required = true)]
         recipient: Vec<PathBuf>,
+        /// Use the TC26 CMS profile (KeyTransRecipientInfo + kexp15 + CTR-ACPKM-OMAC): kuznyechik or magma
+        #[arg(long, value_parser = ["kuznyechik", "magma"])]
+        tc26: Option<String>,
         #[arg(short, long, default_value = "encrypted.p7m")]
         out: PathBuf,
         /// Write PEM ("CMS") instead of DER
@@ -435,6 +438,9 @@ enum CmsCmd {
         /// Private key of the recipient (PKCS#8 PEM; may be password-protected)
         #[arg(long)]
         key: PathBuf,
+        /// Originator certificate for TC26 KeyAgreeRecipientInfo (issuerAndSerialNumber)
+        #[arg(long)]
+        originator: Option<PathBuf>,
         #[arg(short, long, default_value = "decrypted.bin")]
         out: PathBuf,
         #[arg(short, long)]
@@ -1795,6 +1801,7 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
         CmsCmd::Encrypt {
             file,
             recipient,
+            tc26,
             out,
             pem,
             force,
@@ -1804,7 +1811,19 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                 certs.push(load_cert(p)?);
             }
             let data = read(&file)?;
-            let cms = cms::encrypt_for_recipients(&certs, &data)?;
+            let cms = match tc26.as_deref() {
+                Some("kuznyechik") => {
+                    cms::encrypt_tc26(&certs, &data, cms::Tc26Cipher::Kuznyechik)?
+                }
+                Some("magma") => cms::encrypt_tc26(&certs, &data, cms::Tc26Cipher::Magma)?,
+                Some(other) => {
+                    return Err(format!(
+                        "unknown --tc26 value '{}' (use kuznyechik or magma)",
+                        other
+                    ))
+                }
+                None => cms::encrypt_for_recipients(&certs, &data)?,
+            };
             if pem {
                 write(&out, pem::encode("CMS", &cms).as_bytes(), force)?;
             } else {
@@ -1823,12 +1842,18 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
         CmsCmd::Decrypt {
             file,
             key,
+            originator,
             out,
             force,
         } => {
             let key = load_key(&key, password)?;
             let cms_data = pem::der_or_pem(&read(&file)?)?;
-            let plaintext = cms::decrypt(&key, &cms_data)?;
+            let originator_cert = match &originator {
+                Some(p) => Some(load_cert(p)?),
+                None => None,
+            };
+            let plaintext =
+                cms::decrypt_with_originator(&key, &cms_data, originator_cert.as_ref())?;
             write(&out, &plaintext, force)?;
             println!("Decrypted {} bytes -> {}", plaintext.len(), out.display());
             Ok(())

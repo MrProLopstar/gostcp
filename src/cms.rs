@@ -4,7 +4,7 @@
 use crate::der::{self, expect, parse_one, tlv, Tlv};
 use crate::gost::curve::Curve;
 use crate::gost::hash::HashAlg;
-use crate::gost::sign::PrivateKey;
+use crate::gost::sign::{PrivateKey, PublicKey};
 use crate::x509::Certificate;
 
 pub const OID_DATA: &str = "1.2.840.113549.1.7.1";
@@ -707,12 +707,19 @@ pub const OID_GOST28147_89: &str = "1.2.643.2.2.21";
 pub const OID_GOST28147_CRYPTOPRO_A: &str = "1.2.643.2.2.31.1";
 /// id-tc26-gost-28147-param-Z (the S-box also used by GOST R 34.12-2015 Magma)
 pub const OID_GOST28147_PARAM_Z: &str = "1.2.643.7.1.2.5.1.1";
+/// TC26 CMS cipher/agreement OIDs (R 1323565.1.023-2019).
+pub const OID_MAGMA_CTR_ACPKM: &str = "1.2.643.7.1.1.5.1.1";
+pub const OID_MAGMA_CTR_ACPKM_OMAC: &str = "1.2.643.7.1.1.5.1.2";
+pub const OID_KUZNYECHIK_CTR_ACPKM: &str = "1.2.643.7.1.1.5.2.1";
+pub const OID_KUZNYECHIK_CTR_ACPKM_OMAC: &str = "1.2.643.7.1.1.5.2.2";
+pub const OID_MAGMA_KEXP15: &str = "1.2.643.7.1.1.7.1.1";
+pub const OID_KUZNYECHIK_KEXP15: &str = "1.2.643.7.1.1.7.2.1";
 
 use crate::gost::gost89::{
     key_unwrap, key_wrap, Gost89Cfb, SubstBlock, SBOX_CRYPTOPRO_A, SBOX_CRYPTOPRO_B,
     SBOX_CRYPTOPRO_C, SBOX_TC26_Z,
 };
-use crate::gost::vko::vko_key_for_curve;
+use crate::gost::vko::{vko_key_for_curve, vko_raw};
 
 fn sbox_for_param_oid(oid: &str) -> Option<SubstBlock> {
     match oid {
@@ -832,6 +839,150 @@ pub fn encrypt(recipient: &Certificate, data: &[u8]) -> Result<Vec<u8>, String> 
     encrypt_for_recipients(std::slice::from_ref(recipient), data)
 }
 
+/// TC26 CMS content/key-wrap cipher family (R 1323565.1.023 / 1.025).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tc26Cipher {
+    Kuznyechik,
+    Magma,
+}
+
+/// Encrypt data in the TC26 CMS profile: KeyTransRecipientInfo with
+/// kexp15 key wrap, CTR-ACPKM-OMAC content encryption and the encrypted OMAC
+/// tag in EnvelopedData unprotectedAttrs (1.2.643.7.1.0.6.1.1).
+pub fn encrypt_tc26(
+    recipients: &[Certificate],
+    data: &[u8],
+    variant: Tc26Cipher,
+) -> Result<Vec<u8>, String> {
+    use crate::gost::keyexpimp::{kexp15, KexpCipher};
+    if recipients.is_empty() {
+        return Err("CMS: at least one recipient is required".into());
+    }
+    for r in recipients {
+        if r.public_key.curve.is_2001() {
+            return Err("CMS: TC26 profile supports only GOST R 34.10-2012 keys".into());
+        }
+    }
+    let (is_kuz, content_oid, kexp_oid, kexp_cipher) = match variant {
+        Tc26Cipher::Kuznyechik => (
+            true,
+            OID_KUZNYECHIK_CTR_ACPKM_OMAC,
+            OID_KUZNYECHIK_KEXP15,
+            KexpCipher::Kuznyechik,
+        ),
+        Tc26Cipher::Magma => (
+            false,
+            OID_MAGMA_CTR_ACPKM_OMAC,
+            OID_MAGMA_KEXP15,
+            KexpCipher::Magma,
+        ),
+    };
+    let iv_len = kexp_cipher.iv_len();
+    let tag_len = kexp_cipher.mac_len();
+    let ukm_len = iv_len + 8;
+
+    let mut content_key = [0u8; 32];
+    getrandom::fill(&mut content_key).map_err(|e| e.to_string())?;
+    let mut ukm = vec![0u8; ukm_len];
+    getrandom::fill(&mut ukm).map_err(|e| e.to_string())?;
+
+    let keys = crate::gost::hmac::kdf_tree_256(
+        &content_key,
+        b"kdf tree",
+        &ukm[iv_len..],
+        1,
+        512,
+    );
+    if keys.len() < 64 {
+        return Err("CMS: KDF_TREE returned too few bytes".into());
+    }
+    let k1: [u8; 32] = keys[..32].try_into().unwrap();
+    let k2: [u8; 32] = keys[32..64].try_into().unwrap();
+    let tag: Vec<u8> = if is_kuz {
+        crate::gost::kuznyechik::omac(&k2, data).to_vec()
+    } else {
+        crate::gost::magma::omac(&k2, data).to_vec()
+    };
+    let mut combined = Vec::with_capacity(data.len() + tag_len);
+    combined.extend_from_slice(data);
+    combined.extend_from_slice(&tag);
+    let stream = if is_kuz {
+        let iv8: [u8; 8] = ukm[..8].try_into().unwrap();
+        crate::gost::kuznyechik::ctr_acpkm(&k1, &iv8, &combined)
+    } else {
+        let iv4: [u8; 4] = ukm[..4].try_into().unwrap();
+        crate::gost::magma::ctr_acpkm(&k1, &iv4, &combined)
+    };
+    let ciphertext = &stream[..data.len()];
+    let encrypted_tag = &stream[data.len()..];
+
+    let mut ktris = Vec::with_capacity(recipients.len());
+    for recipient in recipients {
+        let eph = PrivateKey::generate(recipient.public_key.curve)?;
+        let mut ukm32 = [0u8; 32];
+        getrandom::fill(&mut ukm32).map_err(|e| e.to_string())?;
+        let shared = keg_key(&eph, &recipient.public_key, &ukm32)?;
+        let mac_key: [u8; 32] = shared[..32].try_into().unwrap();
+        let cipher_key: [u8; 32] = shared[32..].try_into().unwrap();
+        let wrapped = kexp15(
+            kexp_cipher,
+            &mac_key,
+            &cipher_key,
+            &ukm32[24..24 + iv_len],
+            &content_key,
+        );
+        let ephem_spki = crate::x509::encode_spki(&eph.public_key());
+        let key_transport = der::seq(&[
+            der::octet_string(&wrapped),
+            ephem_spki,
+            der::octet_string(&ukm32),
+        ]);
+        let agreement_oid = if recipient.public_key.curve.size() == 64 {
+            "1.2.643.7.1.1.6.2"
+        } else {
+            "1.2.643.7.1.1.6.1"
+        };
+        let key_alg = der::seq(&[
+            der::oid(kexp_oid),
+            der::seq(&[der::oid(agreement_oid)]),
+        ]);
+        ktris.push(der::seq(&[
+            der::integer_u64(0),
+            der::seq(&[
+                recipient.issuer.raw.clone(),
+                der::integer_pos(&recipient.serial),
+            ]),
+            key_alg,
+            der::octet_string(&key_transport),
+        ]));
+    }
+
+    let content_alg = der::seq(&[
+        der::oid(content_oid),
+        der::seq(&[der::octet_string(&ukm)]),
+    ]);
+    let enc_content_info = der::seq(&[
+        der::oid(OID_DATA),
+        content_alg,
+        tlv(0x80, ciphertext),
+    ]);
+    let mac_attr = der::seq(&[
+        der::oid("1.2.643.7.1.0.6.1.1"),
+        der::set(&[der::octet_string(encrypted_tag)]),
+    ]);
+    let unprotected_attrs = tlv(0xa1, &mac_attr);
+    let enveloped = der::seq(&[
+        der::integer_u64(0),
+        der::set_of(&ktris),
+        enc_content_info,
+        unprotected_attrs,
+    ]);
+    Ok(der::seq(&[
+        der::oid(OID_ENVELOPED_DATA),
+        der::ctx(0, true, &enveloped),
+    ]))
+}
+
 fn decrypt_gkt(private_key: &PrivateKey, gkt: &[u8]) -> Result<[u8; 32], String> {
     let (outer, _) = der::parse_ber_tlv(gkt)?;
     expect(outer, 0x30, "GOST_KEY_TRANSPORT")?;
@@ -892,17 +1043,206 @@ fn decrypt_gkt(private_key: &PrivateKey, gkt: &[u8]) -> Result<[u8; 32], String>
 }
 
 fn decrypt_ktri(private_key: &PrivateKey, ktri_content: &[u8]) -> Result<[u8; 32], String> {
+    use crate::gost::keyexpimp::{kimp15, KexpCipher};
     let fields = der::ber_children(ktri_content)?;
     if fields.len() < 4 {
         return Err("KTRI: too few fields".into());
     }
+    let ka = expect(
+        fields[2],
+        0x30,
+        "keyEncryptionAlgorithm",
+    )?;
+    let ka_parts = der::ber_children(ka.content)?;
+    let alg_oid = der::tlv_oid(*ka_parts.first().ok_or("KTRI: empty keyEncryptionAlgorithm")?)?;
     let enc_key = der::expect(fields[3], 0x04, "encryptedKey")?;
+    if alg_oid == OID_KUZNYECHIK_KEXP15 || alg_oid == OID_MAGMA_KEXP15 {
+        // TC26 KTRI with kexp15: encryptedKey = SEQUENCE {
+        //   wrappedKey OCTET STRING, ephemeral SPKI, ukm OCTET STRING(32) }.
+        let cipher = if alg_oid == OID_KUZNYECHIK_KEXP15 {
+            KexpCipher::Kuznyechik
+        } else {
+            KexpCipher::Magma
+        };
+        let seq_tlv = parse_one(enc_key.content)?;
+        expect(seq_tlv, 0x30, "TC26 key transport")?;
+        let gf = der::children(seq_tlv.content)?;
+        if gf.len() < 3 {
+            return Err("TC26 KTRI: too few fields in key transport".into());
+        }
+        let wrapped = expect(gf[0], 0x04, "wrapped key")?.content;
+        let spki = expect(gf[1], 0x30, "ephemeral SPKI")?;
+        let ephem = crate::x509::decode_spki_implicit(spki.content)?;
+        let ukm = expect(gf[2], 0x04, "ukm")?.content;
+        if ukm.len() != 32 {
+            return Err(format!("TC26 KTRI: UKM must be 32 bytes (got {})", ukm.len()));
+        }
+        let shared = keg_key(private_key, &ephem, ukm)?;
+        let mac_key: [u8; 32] = shared[..32].try_into().unwrap();
+        let cipher_key: [u8; 32] = shared[32..].try_into().unwrap();
+        let iv = &ukm[24..24 + cipher.iv_len()];
+        return kimp15(cipher, &mac_key, &cipher_key, iv, wrapped);
+    }
     decrypt_gkt(private_key, enc_key.content)
 }
 
-/// Decrypt a CMS EnvelopedData message. Tries every KeyTransRecipientInfo
-/// until one unwraps with the given private key.
+/// KEG shared key (R 1323565.1.020-2018) used by TC26 CMS (kexp15):
+/// VKO over the first 16 bytes of the 32-byte UKM (interpreted big-endian),
+/// then Streebog-512 for 512-bit keys or Streebog-256 + KDF_TREE to 64 bytes
+/// (seed = UKM[16..24]) for 256-bit keys.
+fn keg_key(
+    private_key: &PrivateKey,
+    peer: &PublicKey,
+    ukm: &[u8],
+) -> Result<[u8; 64], String> {
+    if ukm.len() < 32 {
+        return Err("KARI: UKM must be 32 bytes".into());
+    }
+    let mut real_ukm = [0u8; 16];
+    if ukm[..16].iter().all(|&b| b == 0) {
+        real_ukm[15] = 1;
+    } else {
+        real_ukm.copy_from_slice(&ukm[..16]);
+        real_ukm.reverse();
+    }
+    let raw = vko_raw(private_key, peer, &real_ukm)?;
+    let mut out = [0u8; 64];
+    if private_key.curve.size() == 64 {
+        out.copy_from_slice(&crate::gost::streebog512(&raw));
+    } else {
+        let tmp = crate::gost::streebog256(&raw);
+        let keys = crate::gost::hmac::kdf_tree_256(&tmp, b"kdf tree", &ukm[16..24], 1, 512);
+        if keys.len() < 64 {
+            return Err("KEG: KDF_TREE returned too few bytes".into());
+        }
+        out.copy_from_slice(&keys[..64]);
+    }
+    Ok(out)
+}
+
+/// Decrypt a CMS KeyAgreeRecipientInfo (TC26 profile with kexp15 key wrap).
+fn decrypt_kari(
+    private_key: &PrivateKey,
+    content: &[u8],
+    originator_cert: Option<&Certificate>,
+) -> Result<[u8; 32], String> {
+    use crate::gost::keyexpimp::{kimp15, KexpCipher};
+    let f = der::ber_children(content)?;
+    if f.len() < 4 {
+        return Err("KARI: too few fields".into());
+    }
+    let mut i = 1usize;
+    let mut originator: Option<PublicKey> = None;
+    if f.get(i).map(|t| t.tag) == Some(0xa0) {
+        let outer = der::ber_children(f[i].content)?;
+        if let Some(inner) = outer.first() {
+            match inner.tag {
+                0xa1 => {
+                    // originatorKey [1] IMPLICIT OriginatorPublicKey
+                    originator = Some(crate::x509::decode_spki_implicit(inner.content)?);
+                }
+                0x30 => {
+                    // issuerAndSerialNumber: resolve via --originator certificate
+                    if let Some(cert) = originator_cert {
+                        let p = der::children(inner.content)?;
+                        if p.len() >= 2 {
+                            let serial = der::tlv_to_bytes(p[1])?;
+                            if p[0].full == cert.issuer.raw.as_slice()
+                                && der::trim_leading_zero(&serial)
+                                    == der::trim_leading_zero(&cert.serial)
+                            {
+                                originator = Some(cert.public_key.clone());
+                            }
+                        }
+                    }
+                }
+                0x80 => {
+                    if let Some(cert) = originator_cert {
+                        if cert.ski.as_deref() == Some(inner.content) {
+                            originator = Some(cert.public_key.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let mut ukm: Option<Vec<u8>> = None;
+    if f.get(i).map(|t| t.tag) == Some(0xa1) {
+        let inner = der::ber_children(f[i].content)?;
+        let oct = expect(
+            *inner.first().ok_or("KARI: empty ukm")?,
+            0x04,
+            "ukm OCTET STRING",
+        )?;
+        ukm = Some(oct.content.to_vec());
+        i += 1;
+    }
+    let key_alg = expect(
+        *f.get(i).ok_or("KARI: no keyEncryptionAlgorithm")?,
+        0x30,
+        "keyEncryptionAlgorithm",
+    )?;
+    let ka = der::ber_children(key_alg.content)?;
+    let kexp_oid = der::tlv_oid(*ka.first().ok_or("KARI: empty key algorithm")?)?;
+    let cipher = match kexp_oid.as_str() {
+        OID_KUZNYECHIK_KEXP15 => KexpCipher::Kuznyechik,
+        OID_MAGMA_KEXP15 => KexpCipher::Magma,
+        other => {
+            return Err(format!(
+                "KARI: unsupported key encryption algorithm {}",
+                other
+            ))
+        }
+    };
+    i += 1;
+    let recips = expect(
+        *f.get(i).ok_or("KARI: no recipientEncryptedKeys")?,
+        0x30,
+        "recipientEncryptedKeys",
+    )?;
+    let ukm = ukm.ok_or("KARI: no ukm")?;
+    if ukm.len() != 32 {
+        return Err(format!("KARI: UKM must be 32 bytes (got {})", ukm.len()));
+    }
+    let originator = originator.ok_or(
+        "KARI: cannot resolve originator public key (pass --originator with the originator certificate when issuerAndSerialNumber is used)",
+    )?;
+    let shared = keg_key(private_key, &originator, &ukm)?;
+    let mac_key: [u8; 32] = shared[..32].try_into().unwrap();
+    let cipher_key: [u8; 32] = shared[32..].try_into().unwrap();
+    let iv = &ukm[24..24 + cipher.iv_len()];
+    let mut last_err = String::from("KARI: no RecipientEncryptedKey");
+    for rek in der::children(recips.content)? {
+        expect(rek, 0x30, "RecipientEncryptedKey")?;
+        let parts = der::children(rek.content)?;
+        if parts.len() < 2 {
+            continue;
+        }
+        let enc = expect(parts[1], 0x04, "encryptedKey")?;
+        match kimp15(cipher, &mac_key, &cipher_key, iv, enc.content) {
+            Ok(k) => return Ok(k),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Decrypt a CMS EnvelopedData message. Tries every recipient info until one
+/// unwraps with the given private key. Supports CryptoPro KeyTransRecipientInfo
+/// (GOST 28147-89 / key transport) and TC26 KeyAgreeRecipientInfo with kexp15.
+/// `originator_cert` is needed when a KARI identifies the originator by
+/// issuerAndSerialNumber instead of embedding the originator public key.
 pub fn decrypt(private_key: &PrivateKey, cms_der: &[u8]) -> Result<Vec<u8>, String> {
+    decrypt_with_originator(private_key, cms_der, None)
+}
+
+pub fn decrypt_with_originator(
+    private_key: &PrivateKey,
+    cms_der: &[u8],
+    originator_cert: Option<&Certificate>,
+) -> Result<Vec<u8>, String> {
     let (outer, _) = der::parse_ber_tlv(cms_der)?;
     expect(outer, 0x30, "ContentInfo")?;
     let ci = der::ber_children(outer.content)?;
@@ -932,11 +1272,13 @@ pub fn decrypt(private_key: &PrivateKey, cms_der: &[u8]) -> Result<Vec<u8>, Stri
     let mut session_key: Option<[u8; 32]> = None;
     let mut last_err = String::from("no KeyTransRecipientInfo found");
     for ri in der::ber_children(recipient_infos.content)? {
-        // RecipientInfo CHOICE: ktri is an untagged SEQUENCE ([1] is kari, etc.)
-        if ri.tag != 0x30 {
-            continue;
-        }
-        match decrypt_ktri(private_key, ri.content) {
+        // RecipientInfo CHOICE: ktri is an untagged SEQUENCE, kari is [1].
+        let result = match ri.tag {
+            0x30 => decrypt_ktri(private_key, ri.content),
+            0xa1 => decrypt_kari(private_key, ri.content, originator_cert),
+            _ => continue,
+        };
+        match result {
             Ok(k) => {
                 session_key = Some(k);
                 break;
@@ -958,27 +1300,6 @@ pub fn decrypt(private_key: &PrivateKey, cms_der: &[u8]) -> Result<Vec<u8>, Stri
     let alg = expect(parts[1], 0x30, "contentEncryptionAlgorithm")?;
     let alg_parts = der::children(alg.content)?;
     let cipher_oid = der::tlv_oid(*alg_parts.first().ok_or("CMS: empty cipher alg")?)?;
-    if cipher_oid != OID_GOST28147_89 {
-        return Err(format!("CMS: unsupported content cipher {}", cipher_oid));
-    }
-    let params = expect(
-        *alg_parts.get(1).ok_or("CMS: cipher parameters missing")?,
-        0x30,
-        "GOST_CIPHER_PARAMS",
-    )?;
-    let pp = der::ber_children(params.content)?;
-    if pp.len() < 2 {
-        return Err("CMS: bad GOST_CIPHER_PARAMS".into());
-    }
-    let iv_tlv = der::expect(pp[0], 0x04, "iv")?;
-    if iv_tlv.content.len() != 8 {
-        return Err("CMS: IV must be 8 bytes".into());
-    }
-    let mut iv = [0u8; 8];
-    iv.copy_from_slice(iv_tlv.content);
-    let param_oid = der::tlv_oid(pp[1])?;
-    let sbox = sbox_for_param_oid(&param_oid)
-        .ok_or_else(|| format!("CMS: unsupported cipher parameter set {}", param_oid))?;
     let ct = parts[2];
     let ciphertext = if ct.tag == 0x80 {
         ct.content.to_vec()
@@ -992,8 +1313,145 @@ pub fn decrypt(private_key: &PrivateKey, cms_der: &[u8]) -> Result<Vec<u8>, Stri
         return Err(format!("CMS: unexpected encryptedContent tag {:#04x}", ct.tag));
     };
 
-    let mut cfb = Gost89Cfb::new(sbox, &session_key, iv);
-    Ok(cfb.process(&ciphertext, false))
+    if cipher_oid == OID_GOST28147_89 {
+        let params = expect(
+            *alg_parts.get(1).ok_or("CMS: cipher parameters missing")?,
+            0x30,
+            "GOST_CIPHER_PARAMS",
+        )?;
+        let pp = der::ber_children(params.content)?;
+        if pp.len() < 2 {
+            return Err("CMS: bad GOST_CIPHER_PARAMS".into());
+        }
+        let iv_tlv = der::expect(pp[0], 0x04, "iv")?;
+        if iv_tlv.content.len() != 8 {
+            return Err("CMS: IV must be 8 bytes".into());
+        }
+        let mut iv = [0u8; 8];
+        iv.copy_from_slice(iv_tlv.content);
+        let param_oid = der::tlv_oid(pp[1])?;
+        let sbox = sbox_for_param_oid(&param_oid)
+            .ok_or_else(|| format!("CMS: unsupported cipher parameter set {}", param_oid))?;
+        let mut cfb = Gost89Cfb::new(sbox, &session_key, iv);
+        return Ok(cfb.process(&ciphertext, false));
+    }
+
+    // TC26 CTR-ACPKM(-OMAC) content ciphers: params = SEQUENCE { OCTET STRING ukm }.
+    let is_kuz_omac = cipher_oid == OID_KUZNYECHIK_CTR_ACPKM_OMAC;
+    let is_kuz_plain = cipher_oid == OID_KUZNYECHIK_CTR_ACPKM;
+    let is_magma_omac = cipher_oid == OID_MAGMA_CTR_ACPKM_OMAC;
+    let is_magma_plain = cipher_oid == OID_MAGMA_CTR_ACPKM;
+    if is_kuz_omac || is_kuz_plain || is_magma_omac || is_magma_plain {
+        let params = expect(
+            *alg_parts.get(1).ok_or("CMS: cipher parameters missing")?,
+            0x30,
+            "GOST2015_CIPHER_PARAMS",
+        )?;
+        let pp = der::ber_children(params.content)?;
+        let ukm_tlv = expect(
+            *pp.first().ok_or("CMS: empty GOST2015_CIPHER_PARAMS")?,
+            0x04,
+            "ukm",
+        )?;
+        let ukm = ukm_tlv.content;
+
+        // TC26 CMS stores the OMAC tag (encrypted with the continuing CTR
+        // keystream) in EnvelopedData unprotectedAttrs:
+        //   1.2.643.7.1.0.6.1.1 = id-tc26-cms-mac.
+        // gost-engine places the tag into EnvelopedData unprotectedAttrs.
+        let mut mac_attr: Option<Vec<u8>> = None;
+        for t in env.iter().skip(3) {
+            if t.tag == 0xa1 || t.tag == 0x31 {
+                for attr in der::ber_children(t.content)? {
+                    if attr.tag != 0x30 {
+                        continue;
+                    }
+                    let ap = der::ber_children(attr.content)?;
+                    if ap.len() < 2 {
+                        continue;
+                    }
+                    let aoid = der::tlv_oid(ap[0])?;
+                    if aoid == "1.2.643.7.1.0.6.1.1" {
+                        let vals = der::ber_children(ap[1].content)?;
+                        if let Some(v) = vals.first() {
+                            mac_attr = Some(expect(*v, 0x04, "cms-mac")?.content.to_vec());
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_kuz_omac || is_magma_omac {
+            let mac = mac_attr.ok_or("CMS: missing 1.2.643.7.1.0.6.1.1 (MAC) unprotected attribute")?;
+            let (tag_len, is_kuz, iv, seed) = if is_kuz_omac {
+                if ukm.len() != 16 {
+                    return Err(format!(
+                        "CMS: Kuznyechik UKM must be 16 bytes (got {})",
+                        ukm.len()
+                    ));
+                }
+                (16usize, true, &ukm[..8], &ukm[8..16])
+            } else {
+                if ukm.len() != 12 {
+                    return Err(format!("CMS: Magma UKM must be 12 bytes (got {})", ukm.len()));
+                }
+                (8usize, false, &ukm[..4], &ukm[4..12])
+            };
+            if mac.len() != tag_len {
+                return Err(format!("CMS: MAC attribute length {} != {}", mac.len(), tag_len));
+            }
+            let keys = crate::gost::hmac::kdf_tree_256(&session_key, b"kdf tree", seed, 1, 512);
+            if keys.len() < 64 {
+                return Err("CMS: KDF_TREE returned too few bytes".into());
+            }
+            let k1: [u8; 32] = keys[..32].try_into().unwrap();
+            let k2: [u8; 32] = keys[32..64].try_into().unwrap();
+            let mut combined = ciphertext.clone();
+            combined.extend_from_slice(&mac);
+            let dec: Vec<u8> = if is_kuz {
+                let iv8: [u8; 8] = iv.try_into().unwrap();
+                crate::gost::kuznyechik::ctr_acpkm(&k1, &iv8, &combined)
+            } else {
+                let iv4: [u8; 4] = iv.try_into().unwrap();
+                crate::gost::magma::ctr_acpkm(&k1, &iv4, &combined)
+            };
+            let split = dec.len() - tag_len;
+            let (plain, tag) = dec.split_at(split);
+            let expected: Vec<u8> = if is_kuz {
+                crate::gost::kuznyechik::omac(&k2, plain).to_vec()
+            } else {
+                crate::gost::magma::omac(&k2, plain).to_vec()
+            };
+            let mut diff = 0u8;
+            for i in 0..tag_len {
+                diff |= expected[i] ^ tag[i];
+            }
+            if diff != 0 {
+                return Err("CMS: TC26 CTR-ACPKM-OMAC MAC verification failed".into());
+            }
+            return Ok(plain.to_vec());
+        }
+
+        if is_kuz_plain {
+            if ukm.len() != 16 {
+                return Err(format!(
+                    "CMS: Kuznyechik UKM must be 16 bytes (got {})",
+                    ukm.len()
+                ));
+            }
+            let mut ukm16 = [0u8; 16];
+            ukm16.copy_from_slice(ukm);
+            return crate::gost::kuznyechik::decrypt(&session_key, &ukm16, &ciphertext, false);
+        } else {
+            if ukm.len() != 12 {
+                return Err(format!("CMS: Magma UKM must be 12 bytes (got {})", ukm.len()));
+            }
+            let mut ukm12 = [0u8; 12];
+            ukm12.copy_from_slice(ukm);
+            return crate::gost::magma::decrypt(&session_key, &ukm12, &ciphertext, false);
+        }
+    }
+    Err(format!("CMS: unsupported content cipher {}", cipher_oid))
 }
 
 #[cfg(test)]
@@ -1164,6 +1622,30 @@ mod tests {
         let other_der = x509::create_self_signed(&other_key, "CN=Other CA, O=Example, C=RU", 30, true).unwrap();
         let other = Certificate::from_der(&other_der).unwrap();
         assert!(leaf.verify_issued_by(&other).is_err());
+    }
+
+    #[test]
+    fn tc26_enveloped_roundtrip() {
+        for variant in [Tc26Cipher::Kuznyechik, Tc26Cipher::Magma] {
+            for curve in [Curve::P256A, Curve::P256Ed, Curve::P512A, Curve::P512C] {
+                let (key, cert) = setup(curve);
+                let data = b"TC26 CMS content with KExp15 key transport and CTR-ACPKM-OMAC";
+                let cms = encrypt_tc26(&[cert], data, variant).unwrap();
+                let pt = decrypt(&key, &cms).unwrap();
+                assert_eq!(pt, data, "variant {:?} curve {:?}", variant, curve);
+                // Wrong key must fail.
+                let other = PrivateKey::generate(curve).unwrap();
+                assert!(decrypt(&other, &cms).is_err());
+                // Tampered content must fail the OMAC check.
+                let mut bad = cms.clone();
+                let last = bad.len() - 1;
+                bad[last] ^= 1;
+                assert!(decrypt(&key, &bad).is_err());
+            }
+        }
+        // 2001 curves are rejected in the TC26 profile.
+        let (_, cert2001) = setup(Curve::P256A2001);
+        assert!(encrypt_tc26(&[cert2001], b"x", Tc26Cipher::Kuznyechik).is_err());
     }
 
     #[test]

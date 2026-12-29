@@ -260,6 +260,24 @@ try {
     Check "multi-recipient envelope decrypts with recipient 2 (512-bit)" `
         (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash enc-multi-512.dec).Hash))
 
+    Write-Host "`n--- TC26 CMS profile (kexp15 + CTR-ACPKM-OMAC) ---"
+    Run-Gost cms encrypt message.txt --recipient cert256.der --tc26 kuznyechik -o tc26-kuz.p7m --force
+    & $exe cms decrypt tc26-kuz.p7m --key key256.pem -o tc26-kuz.dec --force | Out-Null
+    Check "TC26 CMS kuznyechik-kexp15 encrypt -> decrypt" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash tc26-kuz.dec).Hash))
+    Run-Gost cms encrypt message.txt --recipient cert256ed.der --tc26 magma -o tc26-mag.p7m --force
+    & $exe cms decrypt tc26-mag.p7m --key key256ed.pem -o tc26-mag.dec --force | Out-Null
+    Check "TC26 CMS magma-kexp15 encrypt -> decrypt (256ed Edwards)" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash tc26-mag.dec).Hash))
+    Run-Gost cms encrypt message.txt --recipient cert256.der --recipient cert512.der --tc26 magma -o tc26-multi.p7m --force
+    & $exe cms decrypt tc26-multi.p7m --key key512.pem -o tc26-multi.dec --force | Out-Null
+    Check "TC26 CMS multi-recipient decrypts with recipient 2 (512-bit)" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash tc26-multi.dec).Hash))
+    $badBytes = [IO.File]::ReadAllBytes((Join-Path $work "tc26-kuz.p7m"))
+    $badBytes[$badBytes.Length - 1] = $badBytes[$badBytes.Length - 1] -bxor 1
+    [IO.File]::WriteAllBytes((Join-Path $work "tc26-bad.p7m"), $badBytes)
+    Check "TC26 CMS rejects tampered MAC tag" ((Get-GostExitCode cms decrypt tc26-bad.p7m --key key256.pem -o tc26-bad.dec --force) -ne 0)
+
     if ($TestCryptoProEncrypt) {
         Write-Host "`n--- CryptoPro encrypts to gostcp certificates; gostcp decrypts ---"
         foreach ($case in @(

@@ -47,6 +47,24 @@ fn inc_counter(counter: &mut [u8; 16]) {
     }
 }
 
+/// Plain CTR (GOST R 34.13-2015) keystream XOR, without ACPKM re-keying.
+pub fn ctr(key: &[u8; 32], iv: &[u8; 8], data: &[u8]) -> Vec<u8> {
+    let mut counter = [0u8; 16];
+    counter[..8].copy_from_slice(iv);
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let gamma = encrypt_block(key, &counter);
+        let chunk = (data.len() - pos).min(BLOCK);
+        for j in 0..chunk {
+            out.push(data[pos + j] ^ gamma[j]);
+        }
+        inc_counter(&mut counter);
+        pos += chunk;
+    }
+    out
+}
+
 /// CTR-ACPKM keystream XOR (encrypt == decrypt).
 pub fn ctr_acpkm(key: &[u8; 32], iv: &[u8; 8], data: &[u8]) -> Vec<u8> {
     let mut key = *key;

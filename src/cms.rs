@@ -854,6 +854,17 @@ pub fn encrypt_tc26(
     data: &[u8],
     variant: Tc26Cipher,
 ) -> Result<Vec<u8>, String> {
+    encrypt_tc26_mode(recipients, data, variant, false)
+}
+
+/// Like `encrypt_tc26`, but with `KeyAgreeRecipientInfo` (kari = true) or
+/// `KeyTransRecipientInfo` (kari = false).
+pub fn encrypt_tc26_mode(
+    recipients: &[Certificate],
+    data: &[u8],
+    variant: Tc26Cipher,
+    kari: bool,
+) -> Result<Vec<u8>, String> {
     use crate::gost::keyexpimp::{kexp15, KexpCipher};
     if recipients.is_empty() {
         return Err("CMS: at least one recipient is required".into());
@@ -932,11 +943,6 @@ pub fn encrypt_tc26(
             &content_key,
         );
         let ephem_spki = crate::x509::encode_spki(&eph.public_key());
-        let key_transport = der::seq(&[
-            der::octet_string(&wrapped),
-            ephem_spki,
-            der::octet_string(&ukm32),
-        ]);
         let agreement_oid = if recipient.public_key.curve.size() == 64 {
             "1.2.643.7.1.1.6.2"
         } else {
@@ -946,15 +952,42 @@ pub fn encrypt_tc26(
             der::oid(kexp_oid),
             der::seq(&[der::oid(agreement_oid)]),
         ]);
-        ktris.push(der::seq(&[
-            der::integer_u64(0),
-            der::seq(&[
-                recipient.issuer.raw.clone(),
-                der::integer_pos(&recipient.serial),
-            ]),
-            key_alg,
-            der::octet_string(&key_transport),
-        ]));
+        let rid = der::seq(&[
+            recipient.issuer.raw.clone(),
+            der::integer_pos(&recipient.serial),
+        ]);
+        if kari {
+            // KeyAgreeRecipientInfo [1] IMPLICIT:
+            // version(3), originator [0] EXPLICIT ([1] IMPLICIT OriginatorPublicKey),
+            // ukm [1] EXPLICIT OCTET STRING(32), keyEncryptionAlgorithm,
+            // recipientEncryptedKeys SEQUENCE OF RecipientEncryptedKey.
+            let spki_tlv = parse_one(&ephem_spki)?;
+            let originator_key = tlv(0xa1, &spki_tlv.content);
+            let originator = der::ctx(0, true, &originator_key);
+            let ukm_tlv = der::ctx(1, true, &der::octet_string(&ukm32));
+            let rek = der::seq(&[rid, der::octet_string(&wrapped)]);
+            let recipient_encrypted_keys = der::seq(&[rek]);
+            let kari_content = der::concat(&[
+                der::integer_u64(3),
+                originator,
+                ukm_tlv,
+                key_alg,
+                recipient_encrypted_keys,
+            ]);
+            ktris.push(tlv(0xa1, &kari_content));
+        } else {
+            let key_transport = der::seq(&[
+                der::octet_string(&wrapped),
+                ephem_spki,
+                der::octet_string(&ukm32),
+            ]);
+            ktris.push(der::seq(&[
+                der::integer_u64(0),
+                rid,
+                key_alg,
+                der::octet_string(&key_transport),
+            ]));
+        }
     }
 
     let content_alg = der::seq(&[
@@ -1626,23 +1659,36 @@ mod tests {
 
     #[test]
     fn tc26_enveloped_roundtrip() {
-        for variant in [Tc26Cipher::Kuznyechik, Tc26Cipher::Magma] {
-            for curve in [Curve::P256A, Curve::P256Ed, Curve::P512A, Curve::P512C] {
-                let (key, cert) = setup(curve);
-                let data = b"TC26 CMS content with KExp15 key transport and CTR-ACPKM-OMAC";
-                let cms = encrypt_tc26(&[cert], data, variant).unwrap();
-                let pt = decrypt(&key, &cms).unwrap();
-                assert_eq!(pt, data, "variant {:?} curve {:?}", variant, curve);
-                // Wrong key must fail.
-                let other = PrivateKey::generate(curve).unwrap();
-                assert!(decrypt(&other, &cms).is_err());
-                // Tampered content must fail the OMAC check.
-                let mut bad = cms.clone();
-                let last = bad.len() - 1;
-                bad[last] ^= 1;
-                assert!(decrypt(&key, &bad).is_err());
+        for kari in [false, true] {
+            for variant in [Tc26Cipher::Kuznyechik, Tc26Cipher::Magma] {
+                for curve in [Curve::P256A, Curve::P256Ed, Curve::P512A, Curve::P512C] {
+                    let (key, cert) = setup(curve);
+                    let data = b"TC26 CMS content with KExp15 key transport and CTR-ACPKM-OMAC";
+                    let cms = encrypt_tc26_mode(&[cert], data, variant, kari).unwrap();
+                    let pt = decrypt(&key, &cms).unwrap();
+                    assert_eq!(
+                        pt, data,
+                        "kari={} variant {:?} curve {:?}",
+                        kari, variant, curve
+                    );
+                    // Wrong key must fail.
+                    let other = PrivateKey::generate(curve).unwrap();
+                    assert!(decrypt(&other, &cms).is_err());
+                    // Tampered content must fail the OMAC check.
+                    let mut bad = cms.clone();
+                    let last = bad.len() - 1;
+                    bad[last] ^= 1;
+                    assert!(decrypt(&key, &bad).is_err());
+                }
             }
         }
+        // Multi-recipient KARI (each recipient gets its own KARI): both keys decrypt.
+        let (k1, c1) = setup(Curve::P256A);
+        let (k2, c2) = setup(Curve::P512A);
+        let data = b"multi-recipient KARI";
+        let cms = encrypt_tc26_mode(&[c1, c2], data, Tc26Cipher::Kuznyechik, true).unwrap();
+        assert_eq!(decrypt(&k1, &cms).unwrap(), data);
+        assert_eq!(decrypt(&k2, &cms).unwrap(), data);
         // 2001 curves are rejected in the TC26 profile.
         let (_, cert2001) = setup(Curve::P256A2001);
         assert!(encrypt_tc26(&[cert2001], b"x", Tc26Cipher::Kuznyechik).is_err());

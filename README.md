@@ -8,7 +8,7 @@
 паролем (PBES2/PBKDF2, RFC 9337) и контейнеры PKCS#12/PFX (RFC 9548 и импорт PFX КриптоПро CSP).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.8.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + все наборы параметров 256/512)**. Лицензия: **MIT**.
+Статус: **v0.9.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + все наборы параметров 256/512)**. Лицензия: **MIT**.
 
 ---
 
@@ -25,7 +25,7 @@
 | CMS SignedData (CAdES-BES): вложенная и отсоединённая подпись, `--cades-strict`, `--no-attrs` | `gostcp cms sign`, `gostcp cms verify` |
 | Проверка подписи, поиск сертификата подписанта, проверка цепочки до доверенного CA (в т.ч. через промежуточные из `--cert`), извлечение подписанного содержимого (`--content-out`), TC26-профиль (R 1323565.1.023) | `gostcp cms verify` |
 | CMS EnvelopedData (CryptoPro key transport, VKO, key wrap, ГОСТ 28147-89 CFB), один или несколько получателей | `gostcp cms encrypt --recipient A --recipient B`, `gostcp cms decrypt` |
-| TC26 CMS (R 1323565.1.023/1.025): `KeyAgreeRecipientInfo` (эпhemeral или статический originator) и `KeyTransRecipientInfo` с `kexp15` (KExp15/KImp15, Магма/Кузнечик), контент `CTR-ACPKM(-OMAC)`, OMAC-тег в `unprotectedAttrs` (`1.2.643.7.1.0.6.1.1`); расшифровка примеров gost-engine `tc26_cms` (`a211`, `a221`, `a231`, `a241`, `a74`), шифрование `--tc26` | `gostcp cms encrypt --tc26 kuznyechik\|magma`, `cms decrypt [--originator cert]` |
+| TC26 CMS (R 1323565.1.023/1.025): `KeyAgreeRecipientInfo` (временный или статический originator) и `KeyTransRecipientInfo` с `kexp15` (KExp15/KImp15, Магма/Кузнечик), контент `CTR-ACPKM(-OMAC)`, OMAC-тег в `unprotectedAttrs` (`1.2.643.7.1.0.6.1.1`); расшифровка примеров gost-engine `tc26_cms` (`a211`, `a221`, `a231`, `a241`, `a74`), шифрование `--tc26` (KTRI или `--tc26-kari`) | `gostcp cms encrypt --tc26 kuznyechik\|magma [--tc26-kari]`, `cms decrypt [--originator cert]` |
 | PKCS#12/PFX: создание (сертификаты открыто или в `EncryptedData` по `--encrypt-certs`), просмотр, извлечение ключа и сертификатов (RFC 9548: PBES2/Кузнечик/Магма, HMAC-Streebog-512 MAC); чтение PFX КриптоПро CSP (legacy keybag `1.2.840.113549.1.12.1.80` + RC2-40-CBC cert bags) | `gostcp pfx export`, `gostcp pfx info`, `gostcp pfx extract` |
 | CRL (X.509 v2, в т.ч. CRL КриптоПро): разбор, проверка подписи и срока, выпуск CRL мини-CA, проверка отзыва сертификата и подписанта CMS | `gostcp crl info`, `crl verify`, `crl issue`, `cert verify --crl`, `cms verify --crl` |
 | OCSP (RFC 6960): запросы, разбор и проверка BasicOCSPResponse, выпуск ответа (good/revoked/unknown), делегированный responder с EKU `id-kp-OCSPSigning`, проверка отзыва сертификата (`cert verify --ocsp`) | `gostcp ocsp request`, `ocsp info`, `ocsp verify`, `ocsp issue`, `cert verify --ocsp` |
@@ -43,7 +43,7 @@
 - **ГОСТ Р 34.11-94** — совпадает с `csptest -hash -alg GOST94_256`.
 - **Реальный CRL УЦ ФНС** (14 058 записей, CRL number 0x0CCE, подпись 2012-256): `gostcp crl info` разбирает, `gostcp crl verify` подтверждает подпись сертификатом УЦ ФНС.
 - **TC26 CMS из gost-engine** (`tcl_tests/tc26_cms`): `gostcp cms decrypt` расшифровывает `encrypted_keyagree_a211.pem` (KARI + Кузнечик kexp15, 512 бит), `encrypted_keyagree_a221.pem` (KARI + Магма kexp15, 256 бит Edwards, `--originator`), `encrypted_keytrans_a231.pem`, `encrypted_keytrans_a241.pem`, `encrypted_keytrans_r1323565_a74.pem` (KTRI + kexp15, Кузнечик/Магма ACPKM(-OMAC)) — результат совпадает с `plain/text_decrypted.plain`; KExp15/KImp15 проверены векторами R 1323565.1.017-2018 B.1/B.2.
-- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **95/95 PASS**:
+- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **97/97 PASS**:
   - КриптоПро проверяет наши сертификаты **всех 11 наборов параметров** (256a/256ed/256b/256c/256d/512a/512b/512c, legacy 256a2001/256b2001/256c2001), CA, leaf от нашего CA (`-rc`) и подпись PKCS#10 (`-rc -req`);
   - КриптоПро проверяет наши CMS-подписи: attached/detached 256a, `--cades-strict`, attached/detached 512a, сертификат от CA, plain PKCS#7 `--no-attrs`, а также подписи на **256ed, 256b, 256c, 256d, 512b, 512c, 256a2001, 256b2001, 256c2001** (`-sfsign -verify`);
   - хеши Стрибог-256/512 совпадают с `csptest -hash -alg GOST12_256/512`;
@@ -53,7 +53,7 @@
   - CRL: выпуск, проверка подписи, проверка отзыва в `cms verify --crl` и `cert verify --crl` (включая отказ при отозванном сертификате и при CRL чужого издателя);
   - OCSP: запрос `ocsp request` → `ocsp info`, выпуск ответа → `ocsp verify`, `cert verify --ocsp` (good проходит, revoked отклоняется), отказ при ответе чужого CA, делегированный responder с EKU `id-kp-OCSPSigning` (без EKU отклоняется);
   - TSP/CAdES-T: `tsp request` → `tsp issue` → `tsp verify` (imprint, nonce, цепочка; неверный nonce отклоняется); `cms sign --tsa-cert/--tsa-key` создаёт CAdES-T-подпись, `cms verify` подтверждает метку времени; КриптоПро (`-sfsign -verify`) проверяет CAdES-T-подпись с меткой времени;
-  - TC26 CMS: `cms encrypt --tc26 kuznyechik|magma` (kexp15 + CTR-ACPKM-OMAC) → `cms decrypt` (включая Edwards-кривую `256ed` и несколько получателей), отказ при подмене OMAC-тега.
+  - TC26 CMS: `cms encrypt --tc26 kuznyechik|magma` (kexp15 + CTR-ACPKM-OMAC) → `cms decrypt` (включая Edwards-кривую `256ed` и несколько получателей), отказ при подмене OMAC-тега; `--tc26-kari` (KeyAgreeRecipientInfo) — одиночный и несколько получателей.
 
 ## Чего пока нет
 
@@ -72,7 +72,7 @@
 cargo build --release        # бинарник: target\release\gostcp.exe
 cargo test                   # 53 теста в debug (2 теста RFC 9548 помечены ignored из-за скорости)
 cargo test --release         # все 55 тестов, ~2 с
-pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 95 кросс-проверок с КриптоПро
+pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 97 кросс-проверок с КриптоПро
 ```
 
 Для скрипта нужен установленный КриптоПро CSP (`csptest.exe`, путь по умолчанию
@@ -138,6 +138,7 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
 
 # 9. TC26 CMS (kexp15 + CTR-ACPKM-OMAC)
 gostcp cms encrypt doc.pdf --recipient cert.pem --tc26 kuznyechik -o doc.p7m
+gostcp cms encrypt doc.pdf --recipient cert.pem --tc26 magma --tc26-kari -o doc-kari.p7m   # KeyAgreeRecipientInfo
 gostcp cms decrypt doc.p7m --key key.pem -o doc.out
 # KeyAgreeRecipientInfo со статическим originator (issuerAndSerialNumber)
 gostcp cms decrypt doc.p7m --key key.pem --originator sender.pem -o doc.out
@@ -245,8 +246,9 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
   `magma-ctr-acpkm(-omac)` (UKM 12 байт), ключи `k1/k2 = KDF_TREE(key, "kdf tree", seed)`, OMAC-тег шифруется
   продолжающимся потоком CTR и кладётся в `EnvelopedData.unprotectedAttrs` (`1.2.643.7.1.0.6.1.1`).
 - **Ограничения.** Сертификаты/CMS из gost-engine `tcl_tests/tc26_cms` с Edwards-ключами читаются и проверяются;
-  TC26-шифрование (`--tc26`) создаёт `KeyTransRecipientInfo` + kexp15; `KeyAgreeRecipientInfo` поддерживается
-  при расшифровке, шифрование с KARI не реализовано.
+  TC26-шифрование (`--tc26`) создаёт `KeyTransRecipientInfo` + kexp15; с `--tc26-kari` — `KeyAgreeRecipientInfo`
+  с временным `originatorKey [1]` (по одному KARI на получателя); расшифровка также поддерживает статический
+  `issuerAndSerialNumber` originator (`--originator`).
 
 ## Безопасность
 
@@ -297,7 +299,7 @@ src/
   pem.rs                PEM
   main.rs               CLI (clap)
 scripts/
-  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (95 проверок)
+  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (97 проверок)
 ```
 
 ## Дорожная карта
@@ -316,8 +318,8 @@ scripts/
 - [x] TSP (RFC 3161): запросы, ответы, проверка/выпуск токенов меток времени; CAdES-T (метка времени подписи)
 - [ ] проверка импорта PFX на реальном файле `certmgr -export -pfx`, проверка экспорта PFX в КриптоПро CSP
 - [x] CMS-шифрование для Edwards-кривых (кофактор 4 в VKO, сверено с КриптоПро: 256ed, 512c)
-- [x] TC26 CMS: KExp15/KImp15, CTR-ACPKM(-OMAC), KeyTransRecipientInfo и KeyAgreeRecipientInfo (расшифровка примеров gost-engine)
-- [ ] TC26 CMS шифрование с KeyAgreeRecipientInfo, CAdES-X/LT, ГОСТ TLS, PKCS#11
+- [x] TC26 CMS: KExp15/KImp15, CTR-ACPKM(-OMAC), KeyTransRecipientInfo и KeyAgreeRecipientInfo (расшифровка примеров gost-engine, шифрование KTRI и KARI)
+- [ ] CAdES-X/LT, ГОСТ TLS, PKCS#11, constant-time ECC
 
 **M3 — инфраструктура**
 CAdES-X/LT, ГОСТ TLS 1.2/1.3, PKCS#11 (Рутокен, JaCarta), ASiC, XMLDSig.

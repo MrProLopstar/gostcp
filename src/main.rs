@@ -421,9 +421,12 @@ enum CmsCmd {
         /// Recipient certificate (PEM or DER); repeat for multiple recipients
         #[arg(long, required = true)]
         recipient: Vec<PathBuf>,
-        /// Use the TC26 CMS profile (KeyTransRecipientInfo + kexp15 + CTR-ACPKM-OMAC): kuznyechik or magma
+        /// Use the TC26 CMS profile (kexp15 + CTR-ACPKM-OMAC): kuznyechik or magma
         #[arg(long, value_parser = ["kuznyechik", "magma"])]
         tc26: Option<String>,
+        /// With --tc26: use KeyAgreeRecipientInfo (ephemeral originator key) instead of KeyTransRecipientInfo
+        #[arg(long)]
+        tc26_kari: bool,
         #[arg(short, long, default_value = "encrypted.p7m")]
         out: PathBuf,
         /// Write PEM ("CMS") instead of DER
@@ -1802,20 +1805,32 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             file,
             recipient,
             tc26,
+            tc26_kari,
             out,
             pem,
             force,
         } => {
+            if tc26_kari && tc26.is_none() {
+                return Err("--tc26-kari requires --tc26 kuznyechik|magma".into());
+            }
             let mut certs = Vec::new();
             for p in &recipient {
                 certs.push(load_cert(p)?);
             }
             let data = read(&file)?;
             let cms = match tc26.as_deref() {
-                Some("kuznyechik") => {
-                    cms::encrypt_tc26(&certs, &data, cms::Tc26Cipher::Kuznyechik)?
-                }
-                Some("magma") => cms::encrypt_tc26(&certs, &data, cms::Tc26Cipher::Magma)?,
+                Some("kuznyechik") => cms::encrypt_tc26_mode(
+                    &certs,
+                    &data,
+                    cms::Tc26Cipher::Kuznyechik,
+                    tc26_kari,
+                )?,
+                Some("magma") => cms::encrypt_tc26_mode(
+                    &certs,
+                    &data,
+                    cms::Tc26Cipher::Magma,
+                    tc26_kari,
+                )?,
                 Some(other) => {
                     return Err(format!(
                         "unknown --tc26 value '{}' (use kuznyechik or magma)",

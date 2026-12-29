@@ -277,6 +277,14 @@ try {
     $badBytes[$badBytes.Length - 1] = $badBytes[$badBytes.Length - 1] -bxor 1
     [IO.File]::WriteAllBytes((Join-Path $work "tc26-bad.p7m"), $badBytes)
     Check "TC26 CMS rejects tampered MAC tag" ((Get-GostExitCode cms decrypt tc26-bad.p7m --key key256.pem -o tc26-bad.dec --force) -ne 0)
+    Run-Gost cms encrypt message.txt --recipient cert256.der --tc26 kuznyechik --tc26-kari -o tc26-kari.p7m --force
+    & $exe cms decrypt tc26-kari.p7m --key key256.pem -o tc26-kari.dec --force | Out-Null
+    Check "TC26 CMS KeyAgreeRecipientInfo (kuznyechik-kexp15) encrypt -> decrypt" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash tc26-kari.dec).Hash))
+    Run-Gost cms encrypt message.txt --recipient cert256.der --recipient cert512.der --tc26 magma --tc26-kari -o tc26-kari-multi.p7m --force
+    & $exe cms decrypt tc26-kari-multi.p7m --key key512.pem -o tc26-kari-multi.dec --force | Out-Null
+    Check "TC26 CMS KARI multi-recipient decrypts with recipient 2 (512-bit)" `
+        (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash tc26-kari-multi.dec).Hash))
 
     if ($TestCryptoProEncrypt) {
         Write-Host "`n--- CryptoPro encrypts to gostcp certificates; gostcp decrypts ---"

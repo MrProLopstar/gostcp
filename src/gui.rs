@@ -268,6 +268,7 @@ mod win {
     const CB_GETCURSEL: UINT = 0x0147;
     const CB_RESETCONTENT: UINT = 0x014B;
     const CB_SETCURSEL: UINT = 0x014E;
+    const EM_SETCUEBANNER: UINT = 0x1501;
     const LB_ADDSTRING: UINT = 0x0180;
     const LB_GETCURSEL: UINT = 0x0188;
     const LB_RESETCONTENT: UINT = 0x0184;
@@ -341,6 +342,60 @@ mod win {
         (v * dpi + 48) / 96
     }
 
+    /// Look for an installed PKCS#11 module (CryptoPro CSP / Rutoken / JaCarta)
+    /// so the GUI is ready to use right after launch without arguments.
+    fn default_module_path() -> Option<String> {
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(v) = std::env::var_os(var) {
+                let p = std::path::PathBuf::from(v);
+                if !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+        for root in [r"C:\Program Files", r"C:\Program Files (x86)"] {
+            let p = std::path::PathBuf::from(root);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+        let candidates = [
+            r"Crypto Pro\CSP\rtpkcs11ecp.dll",
+            r"Aktiv Co\Rutoken ECP\rtpkcs11ecp.dll",
+            r"Aktiv Co\Rutoken\rtpkcs11ecp.dll",
+            r"Aktiv Co\Rutoken PKCS#11\rtpkcs11ecp.dll",
+            r"Aladdin\JaCarta\jcPKCS11-2.dll",
+            r"Aladdin\JaCarta\x64\jcPKCS11-2.dll",
+            r"Aladdin\JaCarta\x86\jcPKCS11-2.dll",
+            r"Aladdin Knowledge Systems\JaCarta\x64\jcPKCS11-2.dll",
+            r"Aladdin Knowledge Systems\JaCarta\x86\jcPKCS11-2.dll",
+        ];
+        for root in &roots {
+            for rel in candidates {
+                let p = root.join(rel);
+                if p.is_file() {
+                    return Some(p.display().to_string());
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for name in [
+                    "rtpkcs11ecp.dll",
+                    "jcPKCS11-2.dll",
+                    "pkcs11.dll",
+                ] {
+                    let p = dir.join(name);
+                    if p.is_file() {
+                        return Some(p.display().to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn mechanisms_text(slot: &SlotInfo) -> String {
         if slot.mechanisms.is_empty() {
             return "Модуль не сообщил список механизмов для этого токена".into();
@@ -365,6 +420,15 @@ mod win {
     enum MsgKind {
         Ok,
         Err,
+        Info,
+    }
+
+    fn status_color(kind: MsgKind) -> COLORREF {
+        match kind {
+            MsgKind::Ok => C_OK,
+            MsgKind::Err => C_ERR,
+            MsgKind::Info => C_MUTED,
+        }
     }
 
     struct ModuleSnapshot {
@@ -546,12 +610,25 @@ mod win {
                 },
             };
             st.build_controls();
-            let initial = INITIAL_MODULE.with(|m| m.borrow_mut().take());
+            let cue = wide("Путь к DLL PKCS#11 (например, rtpkcs11ecp.dll)");
+            SendMessageW(
+                st.controls.path_edit,
+                EM_SETCUEBANNER,
+                1,
+                cue.as_ptr() as LPARAM,
+            );
+            let initial = INITIAL_MODULE
+                .with(|m| m.borrow_mut().take())
+                .filter(|p| !p.trim().is_empty())
+                .or_else(default_module_path);
             if let Some(path) = initial {
-                if !path.trim().is_empty() {
-                    set_text(st.controls.path_edit, &path);
-                    st.reload_module();
-                }
+                set_text(st.controls.path_edit, &path);
+                st.reload_module();
+            } else {
+                st.set_status(
+                    MsgKind::Info,
+                    "Укажите путь к DLL PKCS#11 или нажмите «Обзор…»",
+                );
             }
             st.update_visibility();
             st
@@ -954,7 +1031,10 @@ mod win {
             let path = get_text(self.controls.path_edit).trim().to_string();
             self.module_path = path.clone();
             if path.is_empty() {
-                self.set_status(MsgKind::Err, "Укажите путь к библиотеке PKCS#11");
+                self.set_status(
+                    MsgKind::Info,
+                    "Укажите путь к DLL PKCS#11 или нажмите «Обзор…»",
+                );
                 return;
             }
             let loaded = (|| -> Result<(ModuleInfo, Vec<SlotInfo>), String> {
@@ -1791,10 +1871,7 @@ mod win {
         );
         match &st.pin_status {
             Some((kind, msg)) => {
-                let color = match kind {
-                    MsgKind::Ok => C_OK,
-                    MsgKind::Err => C_ERR,
-                };
+                let color = status_color(*kind);
                 text_draw(
                     hdc,
                     st,
@@ -1864,10 +1941,7 @@ mod win {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         if let Some((kind, msg)) = &st.pin_dialog_status {
-            let color = match kind {
-                MsgKind::Ok => C_OK,
-                MsgKind::Err => C_ERR,
-            };
+            let color = status_color(*kind);
             text_draw(
                 hdc,
                 st,
@@ -1937,10 +2011,7 @@ mod win {
         fill_color(hdc, st.dpi, 14, 620, 712, 1, C_LINE);
         match &st.status {
             Some((kind, msg)) => {
-                let color = match kind {
-                    MsgKind::Ok => C_OK,
-                    MsgKind::Err => C_ERR,
-                };
+                let color = status_color(*kind);
                 text_draw(
                     hdc,
                     st,

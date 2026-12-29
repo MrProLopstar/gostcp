@@ -968,6 +968,7 @@ mod tests {
             not_after: now + 3600,
             is_ca: false,
             key_usage: x509::KU_DIGITAL_SIGNATURE,
+            ext_key_usage: None,
         };
         let leaf_der = x509::build_certificate(&spec).unwrap();
         let leaf = Certificate::from_der(&leaf_der).unwrap();

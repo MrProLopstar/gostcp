@@ -7,6 +7,7 @@
 pub mod cms;
 pub mod crl;
 pub mod cryptopro_keybag;
+pub mod ocsp;
 pub mod der;
 pub mod gost;
 pub mod pbes2;

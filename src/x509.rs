@@ -19,6 +19,8 @@ pub const KU_KEY_AGREEMENT: u16 = 1 << 4;
 pub const KU_KEY_CERT_SIGN: u16 = 1 << 5;
 pub const KU_CRL_SIGN: u16 = 1 << 6;
 
+pub const OID_EKU_OCSP_SIGNING: &str = "1.3.6.1.5.5.7.3.9";
+
 // ---------------------------------------------------------------------------
 // Distinguished names
 // ---------------------------------------------------------------------------
@@ -543,6 +545,8 @@ pub struct CertSpec<'a> {
     pub not_after: i64,
     pub is_ca: bool,
     pub key_usage: u16,
+    /// Extended Key Usage OIDs (2.5.29.37), `None` omits the extension.
+    pub ext_key_usage: Option<&'a [&'a str]>,
 }
 
 pub fn build_certificate(spec: &CertSpec) -> Result<Vec<u8>, String> {
@@ -566,6 +570,14 @@ pub fn build_certificate(spec: &CertSpec) -> Result<Vec<u8>, String> {
             true,
             &encode_key_usage(spec.key_usage),
         ));
+    }
+
+    // Extended key usage
+    if let Some(oids) = spec.ext_key_usage {
+        if !oids.is_empty() {
+            let seq_oids = seq(&oids.iter().map(|o| der::oid(o)).collect::<Vec<_>>());
+            exts.push(extension(OID_EXT_KEY_USAGE, false, &seq_oids));
+        }
     }
 
     // Subject key identifier
@@ -628,6 +640,7 @@ pub fn create_self_signed(
         } else {
             KU_DIGITAL_SIGNATURE | KU_KEY_ENCIPHERMENT | KU_KEY_AGREEMENT
         },
+        ext_key_usage: None,
     };
     build_certificate(&spec)
 }
@@ -724,6 +737,7 @@ mod chain_tests {
             not_after: now + 3600,
             is_ca: true,
             key_usage: KU_KEY_CERT_SIGN,
+            ext_key_usage: None,
         };
         build_certificate(&spec).unwrap()
     }

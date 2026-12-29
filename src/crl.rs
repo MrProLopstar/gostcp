@@ -337,7 +337,6 @@ pub fn create_crl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::der::seq;
     use crate::gost::curve::Curve;
     use crate::gost::PrivateKey;
 

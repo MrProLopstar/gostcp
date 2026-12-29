@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use gostcp::cms::{self, SignOptions};
 use gostcp::crl;
 use gostcp::der;
+use gostcp::ocsp;
 use gostcp::gost::curve::Curve;
 use gostcp::gost::hash::HashAlg;
 use gostcp::gost::{streebog256, streebog512, PrivateKey};
@@ -74,6 +75,76 @@ enum Commands {
     /// Work with X.509 certificate revocation lists (CRL)
     #[command(subcommand)]
     Crl(CrlCmd),
+    /// Work with OCSP requests and responses (RFC 6960)
+    #[command(subcommand)]
+    Ocsp(OcspCmd),
+}
+
+#[derive(Subcommand)]
+enum OcspCmd {
+    /// Build a DER OCSP request for a certificate serial
+    Request {
+        /// Issuer (CA) certificate
+        #[arg(long)]
+        issuer: PathBuf,
+        /// Certificate serial number (hex)
+        #[arg(long)]
+        serial: String,
+        #[arg(short, long, default_value = "ocsp-request.der")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Show OCSP request or response fields
+    Info { file: PathBuf },
+    /// Verify an OCSP response signature and status
+    Verify {
+        #[arg(long)]
+        response: PathBuf,
+        /// Issuer (CA) certificate
+        #[arg(long)]
+        issuer: PathBuf,
+        /// Delegated responder certificate (optional; searched in response too)
+        #[arg(long)]
+        responder: Option<PathBuf>,
+        /// Certificate serial to look up (hex)
+        #[arg(long)]
+        serial: Option<String>,
+        /// Do not fail when the response validity period does not cover now
+        #[arg(long)]
+        ignore_expiry: bool,
+    },
+    /// Issue a signed OCSP response (mini-CA helper)
+    Issue {
+        #[arg(long)]
+        issuer_cert: PathBuf,
+        #[arg(long)]
+        issuer_key: PathBuf,
+        /// Certificate serial(s) to include (hex), repeatable
+        #[arg(long = "serial")]
+        serial: Vec<String>,
+        /// Status: good, revoked or unknown
+        #[arg(long, default_value = "good")]
+        status: String,
+        /// Revocation reason code (0..10) for revoked status
+        #[arg(long)]
+        revocation_reason: Option<u8>,
+        /// Response validity in days (nextUpdate)
+        #[arg(long, default_value_t = 1)]
+        days: u64,
+        /// Sign with a delegated responder certificate (requires OCSPSigning EKU)
+        #[arg(long)]
+        responder_cert: Option<PathBuf>,
+        #[arg(long)]
+        responder_key: Option<PathBuf>,
+        /// Do not embed the signer certificate in the response
+        #[arg(long)]
+        no_certs: bool,
+        #[arg(short, long, default_value = "ocsp-response.der")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -160,6 +231,9 @@ enum CertCmd {
         /// Mark the issued certificate as a CA
         #[arg(long)]
         ca: bool,
+        /// Extended Key Usage values (ocspsigning, serverauth, clientauth, codesigning, emailprotection, timestamping or OID); repeatable
+        #[arg(long = "eku")]
+        eku: Vec<String>,
         #[arg(short, long, default_value = "cert.pem")]
         out: PathBuf,
         #[arg(long)]
@@ -193,7 +267,13 @@ enum CertCmd {
         /// Check revocation against this CRL (must be issued by the issuer)
         #[arg(long)]
         crl: Option<PathBuf>,
-        /// Only check the signature, do not fail on expired certificates/CRLs
+        /// Check revocation against this OCSP response
+        #[arg(long)]
+        ocsp: Option<PathBuf>,
+        /// Delegated OCSP responder certificate (optional)
+        #[arg(long)]
+        responder: Option<PathBuf>,
+        /// Only check the signature, do not fail on expired certificates/CRLs/OCSP responses
         #[arg(long)]
         ignore_expiry: bool,
     },
@@ -467,6 +547,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Cms(cmd) => run_cms(cmd, pw),
         Commands::Pfx(cmd) => run_pfx(cmd, pw),
         Commands::Crl(cmd) => run_crl(cmd, pw),
+        Commands::Ocsp(cmd) => run_ocsp(cmd, pw),
     }
 }
 
@@ -687,10 +768,15 @@ fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
             dn,
             days,
             ca,
+            eku,
             out,
             der,
             force,
         } => {
+            let eku_oids: Vec<&str> = eku
+                .iter()
+                .map(|e| eku_oid(e))
+                .collect::<Result<Vec<_>, _>>()?;
             let ca_cert_obj = load_cert(&ca_cert)?;
             let ca_key_obj = load_key(&ca_key, password)?;
             if !ca_cert_obj.is_ca {
@@ -723,6 +809,11 @@ fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
                     x509::KU_KEY_CERT_SIGN | x509::KU_CRL_SIGN
                 } else {
                     x509::KU_DIGITAL_SIGNATURE | x509::KU_KEY_ENCIPHERMENT | x509::KU_KEY_AGREEMENT
+                },
+                ext_key_usage: if eku_oids.is_empty() {
+                    None
+                } else {
+                    Some(eku_oids.as_slice())
                 },
             };
             let cert_der = x509::build_certificate(&spec)?;
@@ -805,6 +896,8 @@ fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
             cert,
             issuer,
             crl: crl_file,
+            ocsp: ocsp_file,
+            responder,
             ignore_expiry,
         } => {
             let cert = load_cert(&cert)?;
@@ -858,9 +951,342 @@ fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
                     c.crl_number_hex().unwrap_or_else(|| "-".to_string())
                 );
             }
+            if let Some(ocsp_path) = &ocsp_file {
+                let resp_cert = match &responder {
+                    Some(p) => Some(load_cert(p)?),
+                    None => None,
+                };
+                let resp = load_ocsp_response(ocsp_path)?;
+                let basic = resp.verify(&issuer_cert, resp_cert.as_ref())?;
+                let sr = basic.find_status(&issuer_cert, &cert.serial).ok_or(
+                    "OCSP response contains no entry for this certificate (issuer/serial mismatch)",
+                )?;
+                match sr.status {
+                    ocsp::CertStatus::Good => {
+                        if !sr.is_valid_at(now) && !ignore_expiry {
+                            return Err(format!(
+                                "OCSP response is outside its validity period ({} .. {})",
+                                ocsp::format_time(sr.this_update),
+                                sr.next_update
+                                    .map(ocsp::format_time)
+                                    .unwrap_or_else(|| "no nextUpdate".to_string())
+                            ));
+                        }
+                        println!("Revocation  : OK (OCSP good)");
+                    }
+                    ocsp::CertStatus::Revoked => {
+                        println!(
+                            "Revocation  : REVOKED via OCSP at {} (reason {:?})",
+                            sr.revocation_time
+                                .map(ocsp::format_time)
+                                .unwrap_or_else(|| "-".to_string()),
+                            sr.revocation_reason
+                        );
+                        return Err("certificate is revoked (OCSP)".into());
+                    }
+                    ocsp::CertStatus::Unknown => {
+                        println!("Revocation  : UNKNOWN (OCSP)");
+                        return Err("OCSP responder reports certificate status unknown".into());
+                    }
+                }
+            }
             Ok(())
         }
     }
+}
+
+fn parse_serial_arg(s: &str) -> Result<Vec<u8>, String> {
+    let clean: String = s
+        .trim()
+        .trim_start_matches("0x")
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if clean.is_empty() || clean.len() % 2 != 0 {
+        return Err(format!(
+            "invalid serial number '{}' (expected even-length hex)",
+            s
+        ));
+    }
+    hex::decode(&clean).map_err(|e| format!("invalid serial '{}': {}", s, e))
+}
+
+fn load_ocsp_response(path: &PathBuf) -> Result<ocsp::OcspResponse, String> {
+    let data = pem::der_or_pem(&read(path)?)?;
+    ocsp::OcspResponse::from_der(&data)
+}
+
+fn run_ocsp(cmd: OcspCmd, password: Option<&str>) -> Result<(), String> {
+    match cmd {
+        OcspCmd::Request {
+            issuer,
+            serial,
+            out,
+            force,
+        } => {
+            let ca = load_cert(&issuer)?;
+            let serial = parse_serial_arg(&serial)?;
+            let der = ocsp::build_request(&ca, &serial)?;
+            write(&out, &der, force)?;
+            let req = ocsp::OcspRequest::from_der(&der)?;
+            println!("OCSP request created: {}", out.display());
+            println!("Issuer      : {}", ca.subject.to_string_ldap());
+            println!("Serial      : {}", hex::encode_upper(&req.serial));
+            println!("Hash OID    : {}", req.hash_oid);
+            println!(
+                "Name hash   : {}",
+                hex::encode_upper(&req.issuer_name_hash)
+            );
+            println!(
+                "Key hash    : {}",
+                hex::encode_upper(&req.issuer_key_hash)
+            );
+            Ok(())
+        }
+        OcspCmd::Info { file } => {
+            let data = pem::der_or_pem(&read(&file)?)?;
+            if let Ok(resp) = ocsp::OcspResponse::from_der(&data) {
+                println!("OCSP response: {}", file.display());
+                println!(
+                    "Status      : {} ({})",
+                    resp.status,
+                    resp.status_name()
+                );
+                if let Some(t) = &resp.response_type {
+                    println!("Type        : {}", t);
+                }
+                if let Some(basic) = &resp.basic {
+                    println!("Responder   : {}", basic.responder_id.display());
+                    println!(
+                        "Produced at : {}",
+                        ocsp::format_time(basic.produced_at)
+                    );
+                    println!("Signature   : {}", basic.signature_alg);
+                    println!("Responses   : {} entries", basic.responses.len());
+                    for r in &basic.responses {
+                        print_single_response(r, "  ");
+                    }
+                    if !basic.certs.is_empty() {
+                        println!("Embedded certs: {}", basic.certs.len());
+                        for c in &basic.certs {
+                            println!("  - {}", c.subject.to_string_ldap());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let req = ocsp::OcspRequest::from_der(&data)
+                .map_err(|e| format!("not an OCSP response or request: {}", e))?;
+            println!("OCSP request: {}", file.display());
+            println!("Serial      : {}", hex::encode_upper(&req.serial));
+            println!("Hash OID    : {}", req.hash_oid);
+            println!(
+                "Name hash   : {}",
+                hex::encode_upper(&req.issuer_name_hash)
+            );
+            println!(
+                "Key hash    : {}",
+                hex::encode_upper(&req.issuer_key_hash)
+            );
+            Ok(())
+        }
+        OcspCmd::Verify {
+            response,
+            issuer,
+            responder,
+            serial,
+            ignore_expiry,
+        } => {
+            let resp = load_ocsp_response(&response)?;
+            let issuer_cert = load_cert(&issuer)?;
+            let responder_cert = match &responder {
+                Some(p) => Some(load_cert(p)?),
+                None => None,
+            };
+            let basic = resp.verify(&issuer_cert, responder_cert.as_ref())?;
+            println!("Response status : {} ({})", resp.status, resp.status_name());
+            println!("Responder       : {}", basic.responder_id.display());
+            println!(
+                "Produced at     : {}",
+                ocsp::format_time(basic.produced_at)
+            );
+            println!(
+                "Signature       : OK ({}, {} entries)",
+                basic.signature_alg,
+                basic.responses.len()
+            );
+            let now = der::now_unix();
+            if let Some(serial) = &serial {
+                let serial = parse_serial_arg(serial)?;
+                let sr = basic
+                    .find_status(&issuer_cert, &serial)
+                    .ok_or("OCSP response contains no entry for this certificate serial")?;
+                println!(
+                    "Certificate     : serial {} -> {}",
+                    sr.serial_hex(),
+                    sr.status.name()
+                );
+                println!(
+                    "Validity        : {} .. {}",
+                    ocsp::format_time(sr.this_update),
+                    sr.next_update
+                        .map(ocsp::format_time)
+                        .unwrap_or_else(|| "no nextUpdate".to_string())
+                );
+                if !sr.is_valid_at(now) {
+                    if !ignore_expiry {
+                        return Err(format!(
+                            "OCSP response is outside its validity period ({} .. {})",
+                            ocsp::format_time(sr.this_update),
+                            sr.next_update
+                                .map(ocsp::format_time)
+                                .unwrap_or_else(|| "no nextUpdate".to_string())
+                        ));
+                    }
+                    println!("Validity        : outside current time (ignored)");
+                }
+                match sr.status {
+                    ocsp::CertStatus::Revoked => {
+                        println!(
+                            "Revocation      : {} (reason {:?})",
+                            sr.revocation_time
+                                .map(ocsp::format_time)
+                                .unwrap_or_else(|| "-".to_string()),
+                            sr.revocation_reason
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        OcspCmd::Issue {
+            issuer_cert,
+            issuer_key,
+            serial,
+            status,
+            revocation_reason,
+            days,
+            responder_cert,
+            responder_key,
+            no_certs,
+            out,
+            force,
+        } => {
+            if serial.is_empty() {
+                return Err("at least one --serial is required".into());
+            }
+            let ca = load_cert(&issuer_cert)?;
+            let ca_key = load_key(&issuer_key, password)?;
+            if ca.public_key != ca_key.public_key() {
+                return Err("issuer certificate does not match issuer private key".into());
+            }
+            let (signer_cert, signer_key) = match (&responder_cert, &responder_key) {
+                (Some(c), Some(k)) => {
+                    let rc = load_cert(c)?;
+                    let rk = load_key(k, password)?;
+                    if rc.public_key != rk.public_key() {
+                        return Err("responder certificate does not match responder private key".into());
+                    }
+                    (rc, rk)
+                }
+                (None, None) => (ca.clone(), ca_key),
+                _ => {
+                    return Err(
+                        "--responder-cert and --responder-key must be specified together".into(),
+                    )
+                }
+            };
+            let status = match status.to_ascii_lowercase().as_str() {
+                "good" => ocsp::CertStatus::Good,
+                "revoked" => ocsp::CertStatus::Revoked,
+                "unknown" => ocsp::CertStatus::Unknown,
+                other => {
+                    return Err(format!(
+                        "unknown OCSP status '{}' (use good, revoked or unknown)",
+                        other
+                    ))
+                }
+            };
+            let now = der::now_unix();
+            let mut items = Vec::new();
+            for s in &serial {
+                let serial_bytes = parse_serial_arg(s)?;
+                items.push(ocsp::OcspItem {
+                    serial: serial_bytes,
+                    status: status.clone(),
+                    revocation_time: if status == ocsp::CertStatus::Revoked {
+                        Some(now - 60)
+                    } else {
+                        None
+                    },
+                    revocation_reason,
+                    this_update: None,
+                    next_update: None,
+                });
+            }
+            let der = ocsp::create_response(
+                &ca,
+                &signer_key,
+                &signer_cert,
+                &items,
+                now,
+                Some(now + days as i64 * 86400),
+                !no_certs,
+            )?;
+            write(&out, &der, force)?;
+            let resp = ocsp::OcspResponse::from_der(&der)?;
+            println!("OCSP response created: {}", out.display());
+            println!("Responder   : {}", signer_cert.subject.to_string_ldap());
+            println!("Signature   : {}", signer_key.curve.sig_oid());
+            println!(
+                "Entries     : {} ({})",
+                items.len(),
+                status.name()
+            );
+            println!(
+                "Valid       : {} .. {}",
+                ocsp::format_time(resp.basic.as_ref().unwrap().responses[0].this_update),
+                ocsp::format_time(now + days as i64 * 86400)
+            );
+            Ok(())
+        }
+    }
+}
+
+fn print_single_response(r: &ocsp::SingleResponse, prefix: &str) {
+    let mut extra = String::new();
+    if let Some(rt) = r.revocation_time {
+        extra.push_str(&format!(" revoked_at={}", ocsp::format_time(rt)));
+    }
+    if let Some(reason) = r.revocation_reason {
+        extra.push_str(&format!(" reason={}", reason));
+    }
+    println!(
+        "{}serial={} status={}{} thisUpdate={} nextUpdate={}",
+        prefix,
+        r.serial_hex(),
+        r.status.name(),
+        extra,
+        ocsp::format_time(r.this_update),
+        r.next_update
+            .map(ocsp::format_time)
+            .unwrap_or_else(|| "-".to_string())
+    );
+}
+
+fn eku_oid(value: &str) -> Result<&'static str, String> {
+    let v = value.trim();
+    let oid: &'static str = match v.to_ascii_lowercase().as_str() {
+        "ocspsigning" | "ocsp-signing" | "ocsp" => "1.3.6.1.5.5.7.3.9",
+        "serverauth" | "server-auth" => "1.3.6.1.5.5.7.3.1",
+        "clientauth" | "client-auth" => "1.3.6.1.5.5.7.3.2",
+        "codesigning" | "code-signing" => "1.3.6.1.5.5.7.3.3",
+        "emailprotection" | "email-protection" => "1.3.6.1.5.5.7.3.4",
+        "timestamping" | "time-stamping" => "1.3.6.1.5.5.7.3.8",
+        _ => return Err(format!("unknown EKU '{}' (use ocspsigning, serverauth, clientauth, codesigning, emailprotection, timestamping or dotted OID)", value)),
+    };
+    Ok(oid)
 }
 
 fn resolve_curve(curve: Option<&str>, alg512: bool) -> Result<Curve, String> {

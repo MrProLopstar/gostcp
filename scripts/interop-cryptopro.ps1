@@ -352,6 +352,28 @@ try {
     Check "cms verify rejects revoked signer (CRL)" ((Get-GostExitCode cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --crl inter-revoked.crl --quiet) -ne 0)
     Check "cert verify --crl rejects revoked certificate" ((Get-GostExitCode cert verify --cert leaf2.pem --issuer inter.pem --crl inter-revoked.crl) -ne 0)
     Check "cms verify rejects a CRL from a different issuer" ((Get-GostExitCode cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --crl root-empty.crl --quiet) -ne 0)
+
+    Write-Host "`n--- OCSP: request, issue, verify, delegated responder ---"
+    $interSerial = ((& $exe cert info inter.pem | Select-String "^Serial") -replace '^Serial\s*:\s*', '').Trim()
+    Run-Gost ocsp request --issuer root.pem --serial $interSerial -o ocsp-req.der --force
+    & $exe ocsp info ocsp-req.der | Out-Null
+    Check "ocsp request -> ocsp info" ($LASTEXITCODE -eq 0)
+    Run-Gost ocsp issue --issuer-cert root.pem --issuer-key root.key --serial $interSerial --status good --days 1 -o ocsp-good.der --force
+    & $exe ocsp verify --response ocsp-good.der --issuer root.pem --serial $interSerial | Out-Null
+    Check "ocsp issue (good) -> ocsp verify --issuer --serial" ($LASTEXITCODE -eq 0)
+    & $exe cert verify --cert inter.pem --issuer root.pem --ocsp ocsp-good.der | Out-Null
+    Check "cert verify --ocsp accepts good certificate" ($LASTEXITCODE -eq 0)
+    Run-Gost ocsp issue --issuer-cert root.pem --issuer-key root.key --serial $interSerial --status revoked --revocation-reason 1 -o ocsp-revoked.der --force
+    Check "cert verify --ocsp rejects revoked certificate" ((Get-GostExitCode cert verify --cert inter.pem --issuer root.pem --ocsp ocsp-revoked.der) -ne 0)
+    Check "ocsp verify rejects response signed by another CA" ((Get-GostExitCode ocsp verify --response ocsp-good.der --issuer inter.pem --serial $interSerial) -ne 0)
+    Run-Gost keygen -o ocsp-resp.key --force
+    Run-Gost cert issue --ca-cert root.pem --ca-key root.key --subject-key ocsp-resp.key --dn "CN=OCSP Responder, O=gostcp, C=RU" --eku ocspsigning -o ocsp-resp.pem --force
+    Run-Gost ocsp issue --issuer-cert root.pem --issuer-key root.key --responder-cert ocsp-resp.pem --responder-key ocsp-resp.key --serial $interSerial --status good -o ocsp-delegated.der --force
+    & $exe ocsp verify --response ocsp-delegated.der --issuer root.pem --serial $interSerial | Out-Null
+    Check "delegated responder (OCSPSigning EKU, embedded cert) verifies" ($LASTEXITCODE -eq 0)
+    Run-Gost keygen -o noeku.key --force
+    Run-Gost cert issue --ca-cert root.pem --ca-key root.key --subject-key noeku.key --dn "CN=No EKU, O=gostcp, C=RU" -o noeku.pem --force
+    Check "delegated responder without OCSPSigning EKU is rejected" ((Get-GostExitCode ocsp issue --issuer-cert root.pem --issuer-key root.key --responder-cert noeku.pem --responder-key noeku.key --serial $interSerial --status good -o ocsp-bad.der --force) -ne 0)
 }
 finally {
     Pop-Location

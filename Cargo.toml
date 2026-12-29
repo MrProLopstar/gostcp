@@ -1,6 +1,6 @@
 [package]
 name = "gostcp"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 description = "Open-source GOST cryptography toolkit: GOST R 34.10-2012, 34.11-2012, 34.12-2015, CMS (CAdES-BES, EnvelopedData), X.509, PKCS#12/PFX. CryptoPro-compatible."

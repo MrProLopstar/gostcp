@@ -374,6 +374,20 @@ try {
     Run-Gost keygen -o noeku.key --force
     Run-Gost cert issue --ca-cert root.pem --ca-key root.key --subject-key noeku.key --dn "CN=No EKU, O=gostcp, C=RU" -o noeku.pem --force
     Check "delegated responder without OCSPSigning EKU is rejected" ((Get-GostExitCode ocsp issue --issuer-cert root.pem --issuer-key root.key --responder-cert noeku.pem --responder-key noeku.key --serial $interSerial --status good -o ocsp-bad.der --force) -ne 0)
+
+    Write-Host "`n--- RFC 3161 TSP and CAdES-T ---"
+    Run-Gost tsp request --file message.txt --cert-req -o tsp-req.tsq --force
+    $tsqInfo = & $exe tsp info tsp-req.tsq
+    Check "tsp request -> tsp info" (($LASTEXITCODE -eq 0) -and ($tsqInfo -match "Digest"))
+    $tsqNonce = (($tsqInfo | Select-String "^Nonce\s*:\s*") -replace '^Nonce\s*:\s*', '').Trim()
+    Run-Gost tsp issue --request tsp-req.tsq --tsa-cert root.pem --tsa-key root.key -o tsp-resp.tsr --force
+    & $exe tsp verify --response tsp-resp.tsr --ca root.pem --file message.txt --nonce $tsqNonce | Out-Null
+    Check "tsp issue -> tsp verify (imprint, nonce, trust chain)" ($LASTEXITCODE -eq 0)
+    Check "tsp verify rejects wrong nonce" ((Get-GostExitCode tsp verify --response tsp-resp.tsr --ca root.pem --file message.txt --nonce 0102) -ne 0)
+    Run-Gost cms sign message.txt --key key256.pem --cert cert256.der --tsa-cert root.pem --tsa-key root.key -o sig-cades-t.p7s --force
+    $tVerify = & $exe cms verify sig-cades-t.p7s --ca cert256.der
+    Check "cms sign --tsa-cert/--tsa-key produces verifiable CAdES-T" (($LASTEXITCODE -eq 0) -and ($tVerify -match "CAdES-T"))
+    Verify-Cms "CMS attached, CAdES-T (signature timestamp)" "sig-cades-t.p7s"
 }
 finally {
     Pop-Location

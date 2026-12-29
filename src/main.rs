@@ -2,9 +2,10 @@ use clap::{Parser, Subcommand};
 use gostcp::cms::{self, SignOptions};
 use gostcp::crl;
 use gostcp::der;
-use gostcp::ocsp;
-use gostcp::gost::curve::Curve;
 use gostcp::gost::hash::HashAlg;
+use gostcp::ocsp;
+use gostcp::tsp;
+use gostcp::gost::curve::Curve;
 use gostcp::gost::{streebog256, streebog512, PrivateKey};
 use gostcp::pem;
 use gostcp::pkcs12;
@@ -78,6 +79,97 @@ enum Commands {
     /// Work with OCSP requests and responses (RFC 6960)
     #[command(subcommand)]
     Ocsp(OcspCmd),
+    /// Work with RFC 3161 time-stamp requests and responses (TSP)
+    #[command(subcommand)]
+    Tsp(TspCmd),
+}
+
+#[derive(Subcommand)]
+enum TspCmd {
+    /// Build a DER TimeStampReq for a file
+    Request {
+        /// File to hash (or use --digest)
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Message digest in hex (instead of --file)
+        #[arg(long)]
+        digest: Option<String>,
+        /// Hash algorithm: streebog256 (default), streebog512, gost94
+        #[arg(long, default_value = "streebog256")]
+        alg: String,
+        /// Requested TSA policy OID
+        #[arg(long)]
+        policy: Option<String>,
+        /// Nonce as hex (default: random 8-byte nonce)
+        #[arg(long)]
+        nonce: Option<String>,
+        /// Do not include a nonce
+        #[arg(long)]
+        no_nonce: bool,
+        /// Ask the TSA to include its certificate (certReq)
+        #[arg(long)]
+        cert_req: bool,
+        #[arg(short, long, default_value = "timestamp.tsq")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Show TimeStampReq or TimeStampResp fields
+    Info { file: PathBuf },
+    /// Verify a TimeStampResp and its token
+    Verify {
+        #[arg(long)]
+        response: PathBuf,
+        /// TSA certificate / trust anchor (repeatable; also used to find an unembedded TSA cert)
+        #[arg(long = "ca")]
+        ca: Vec<PathBuf>,
+        /// Data file the timestamp must cover
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Expected message digest in hex (instead of --file)
+        #[arg(long)]
+        digest: Option<String>,
+        /// Hash algorithm for --file: streebog256 (default), streebog512, gost94
+        #[arg(long, default_value = "streebog256")]
+        alg: String,
+        /// Expected nonce (hex)
+        #[arg(long)]
+        nonce: Option<String>,
+    },
+    /// Issue a signed timestamp response (mini-TSA helper)
+    Issue {
+        /// Incoming TimeStampReq file (or use --digest)
+        #[arg(long)]
+        request: Option<PathBuf>,
+        /// Message digest in hex (when no --request)
+        #[arg(long)]
+        digest: Option<String>,
+        /// Hash algorithm for --digest: streebog256 (default), streebog512, gost94
+        #[arg(long, default_value = "streebog256")]
+        alg: String,
+        /// Override TSA policy OID
+        #[arg(long)]
+        policy: Option<String>,
+        /// Nonce (hex) when no --request
+        #[arg(long)]
+        nonce: Option<String>,
+        /// TSA certificate
+        #[arg(long)]
+        tsa_cert: PathBuf,
+        /// TSA private key
+        #[arg(long)]
+        tsa_key: PathBuf,
+        /// Serial number of the timestamp token (hex; default random)
+        #[arg(long)]
+        serial: Option<String>,
+        /// Do not embed the TSA certificate in the token
+        #[arg(long)]
+        no_certs: bool,
+        #[arg(short, long, default_value = "timestamp.tsr")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -308,6 +400,12 @@ enum CmsCmd {
         /// Include issuerSerial in ESSCertIDv2 (strict CAdES)
         #[arg(long)]
         cades_strict: bool,
+        /// TSA certificate for a CAdES-T signature timestamp (requires --tsa-key)
+        #[arg(long)]
+        tsa_cert: Option<PathBuf>,
+        /// TSA private key for a CAdES-T signature timestamp (requires --tsa-cert)
+        #[arg(long)]
+        tsa_key: Option<PathBuf>,
         /// Write PEM ("CMS") instead of DER
         #[arg(long)]
         pem: bool,
@@ -548,6 +646,303 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Pfx(cmd) => run_pfx(cmd, pw),
         Commands::Crl(cmd) => run_crl(cmd, pw),
         Commands::Ocsp(cmd) => run_ocsp(cmd, pw),
+        Commands::Tsp(cmd) => run_tsp(cmd, pw),
+    }
+}
+
+fn parse_hash_alg(s: &str) -> Result<HashAlg, String> {
+    match s.to_ascii_lowercase().replace('-', "").as_str() {
+        "streebog256" | "gost2012_256" | "256" | "gost34112012256" => Ok(HashAlg::Streebog256),
+        "streebog512" | "gost2012_512" | "512" | "gost34112012512" => Ok(HashAlg::Streebog512),
+        "gost94" | "gost341194" | "94" => Ok(HashAlg::Gost94),
+        _ => Err(format!(
+            "unknown hash algorithm '{}' (use streebog256, streebog512 or gost94)",
+            s
+        )),
+    }
+}
+
+fn digest_from_args(
+    file: &Option<PathBuf>,
+    digest: &Option<String>,
+    alg: &str,
+) -> Result<(HashAlg, Vec<u8>), String> {
+    let alg = parse_hash_alg(alg)?;
+    match (file, digest) {
+        (Some(_), Some(_)) => Err("specify either --file or --digest, not both".into()),
+        (None, None) => Err("one of --file or --digest is required".into()),
+        (Some(path), None) => {
+            let data = read(path)?;
+            Ok((alg, alg.digest(&data)))
+        }
+        (None, Some(hex_str)) => {
+            let clean: String = hex_str
+                .trim()
+                .trim_start_matches("0x")
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect();
+            let bytes = hex::decode(&clean).map_err(|e| format!("bad hex digest: {}", e))?;
+            if bytes.len() != alg.size() {
+                return Err(format!(
+                    "digest length {} does not match {}",
+                    bytes.len(),
+                    alg.name()
+                ));
+            }
+            Ok((alg, bytes))
+        }
+    }
+}
+
+fn run_tsp(cmd: TspCmd, password: Option<&str>) -> Result<(), String> {
+    match cmd {
+        TspCmd::Request {
+            file,
+            digest,
+            alg,
+            policy,
+            nonce,
+            no_nonce,
+            cert_req,
+            out,
+            force,
+        } => {
+            let (alg, digest) = digest_from_args(&file, &digest, &alg)?;
+            let nonce_bytes = match (&nonce, no_nonce) {
+                (Some(n), false) => {
+                    let clean: String = n
+                        .trim()
+                        .trim_start_matches("0x")
+                        .chars()
+                        .filter(|c| c.is_ascii_hexdigit())
+                        .collect();
+                    Some(hex::decode(&clean).map_err(|e| format!("bad nonce hex: {}", e))?)
+                }
+                (Some(_), true) => return Err("--nonce and --no-nonce cannot be combined".into()),
+                (None, true) => None,
+                (None, false) => Some(tsp::random_nonce()?),
+            };
+            let der = tsp::build_request(
+                alg,
+                &digest,
+                policy.as_deref(),
+                nonce_bytes.as_deref(),
+                cert_req,
+            )?;
+            write(&out, &der, force)?;
+            let req = tsp::TspRequest::from_der(&der)?;
+            println!("Time-stamp request created: {}", out.display());
+            println!("Version    : {}", req.version);
+            println!("Hash alg   : {} ({})", req.hash_oid, alg.name());
+            println!("Digest     : {}", hex::encode_upper(&req.hashed_message));
+            if let Some(p) = &req.policy {
+                println!("Policy     : {}", p);
+            }
+            if let Some(n) = &req.nonce {
+                println!("Nonce      : {}", hex::encode_upper(n));
+            }
+            println!("certReq    : {}", req.cert_req);
+            Ok(())
+        }
+        TspCmd::Info { file } => {
+            let data = pem::der_or_pem(&read(&file)?)?;
+            if let Ok(resp) = tsp::TspResponse::from_der(&data) {
+                println!("Time-stamp response: {}", file.display());
+                println!(
+                    "Status     : {} ({})",
+                    resp.status,
+                    resp.status_name()
+                );
+                if !resp.status_strings.is_empty() {
+                    println!("Status text: {}", resp.status_strings.join("; "));
+                }
+                if let Some(fi) = &resp.fail_info {
+                    println!("Fail info  : {}", hex::encode_upper(fi));
+                }
+                if let Some(info) = &resp.token_info {
+                    println!("Policy     : {}", info.policy);
+                    println!(
+                        "Hash alg   : {} ({})",
+                        info.hash_oid,
+                        info.hash_alg().map(|a| a.name()).unwrap_or("unknown")
+                    );
+                    println!("Message imprint: {}", hex::encode_upper(&info.hashed_message));
+                    println!("Serial     : {}", info.serial_hex());
+                    println!("Gen time   : {}", tsp::format_time(info.gen_time));
+                    if let Some(n) = &info.nonce {
+                        println!("Nonce      : {}", hex::encode_upper(n));
+                    }
+                    println!("Token      : {} bytes", resp.token.as_ref().map(|t| t.len()).unwrap_or(0));
+                    if let Some(token) = &resp.token {
+                        if let Ok(results) =
+                            cms::verify_with_content_type(token, None, &[], Some(tsp::OID_TST_INFO))
+                        {
+                            for r in results {
+                                println!("TSA signer : {}", r.signer_subject);
+                                println!("TSA serial : {}", r.signer_serial);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let req = tsp::TspRequest::from_der(&data)
+                .map_err(|e| format!("not a TimeStampResp or TimeStampReq: {}", e))?;
+            println!("Time-stamp request: {}", file.display());
+            println!("Version    : {}", req.version);
+            println!("Hash alg   : {}", req.hash_oid);
+            println!("Digest     : {}", hex::encode_upper(&req.hashed_message));
+            if let Some(p) = &req.policy {
+                println!("Policy     : {}", p);
+            }
+            if let Some(n) = &req.nonce {
+                println!("Nonce      : {}", hex::encode_upper(n));
+            }
+            println!("certReq    : {}", req.cert_req);
+            Ok(())
+        }
+        TspCmd::Verify {
+            response,
+            ca,
+            file,
+            digest,
+            alg,
+            nonce,
+        } => {
+            let data = pem::der_or_pem(&read(&response)?)?;
+            let resp = tsp::TspResponse::from_der(&data)?;
+            let ca_certs: Vec<Certificate> = ca
+                .iter()
+                .map(|p| load_cert(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected = if file.is_some() || digest.is_some() {
+                let (alg, d) = digest_from_args(&file, &digest, &alg)?;
+                Some((alg, d))
+            } else {
+                None
+            };
+            let expected_nonce = match &nonce {
+                Some(n) => {
+                    let clean: String = n
+                        .trim()
+                        .trim_start_matches("0x")
+                        .chars()
+                        .filter(|c| c.is_ascii_hexdigit())
+                        .collect();
+                    Some(hex::decode(&clean).map_err(|e| format!("bad nonce hex: {}", e))?)
+                }
+                None => None,
+            };
+            let verified = tsp::verify_token(
+                &resp,
+                &ca_certs,
+                expected.as_ref().map(|(a, d)| (*a, d.as_slice())),
+                expected_nonce.as_deref(),
+            )?;
+            println!("Status     : {} ({})", resp.status, resp.status_name());
+            println!("Policy     : {}", verified.token_info.policy);
+            println!(
+                "Message imprint: {} ({})",
+                hex::encode_upper(&verified.token_info.hashed_message),
+                verified
+                    .token_info
+                    .hash_alg()
+                    .map(|a| a.name())
+                    .unwrap_or("unknown")
+            );
+            println!("Serial     : {}", verified.token_info.serial_hex());
+            println!("Gen time   : {}", tsp::format_time(verified.token_info.gen_time));
+            if let Some(n) = &verified.token_info.nonce {
+                println!("Nonce      : {}", hex::encode_upper(n));
+            }
+            println!("Token sign : OK ({})", verified.signer.subject.to_string_ldap());
+            if !ca_certs.is_empty() {
+                x509::verify_chain(&verified.signer, &ca_certs, &[])?;
+                println!("Chain      : OK (trusted TSA)");
+            } else {
+                println!("Chain      : not checked (no --ca given)");
+            }
+            if expected.is_some() {
+                println!("Imprint    : matches the supplied data");
+            }
+            Ok(())
+        }
+        TspCmd::Issue {
+            request,
+            digest,
+            alg,
+            policy,
+            nonce,
+            tsa_cert,
+            tsa_key,
+            serial,
+            no_certs,
+            out,
+            force,
+        } => {
+            let req = match (&request, &digest) {
+                (Some(path), None) => {
+                    let data = pem::der_or_pem(&read(path)?)?;
+                    tsp::TspRequest::from_der(&data)?
+                }
+                (None, Some(_)) => {
+                    let (alg, digest_bytes) = digest_from_args(&None, &digest, &alg)?;
+                    let nonce_bytes = match &nonce {
+                        Some(n) => {
+                            let clean: String = n
+                                .trim()
+                                .trim_start_matches("0x")
+                                .chars()
+                                .filter(|c| c.is_ascii_hexdigit())
+                                .collect();
+                            Some(hex::decode(&clean).map_err(|e| format!("bad nonce hex: {}", e))?)
+                        }
+                        None => None,
+                    };
+                    let der = tsp::build_request(alg, &digest_bytes, None, nonce_bytes.as_deref(), false)?;
+                    tsp::TspRequest::from_der(&der)?
+                }
+                _ => return Err("specify exactly one of --request or --digest".into()),
+            };
+            let cert = load_cert(&tsa_cert)?;
+            let key = load_key(&tsa_key, password)?;
+            let serial_bytes = match &serial {
+                Some(s) => parse_serial_arg(s)?,
+                None => {
+                    let mut s = [0u8; 8];
+                    getrandom::fill(&mut s).map_err(|e| e.to_string())?;
+                    s[0] &= 0x7f;
+                    if s.iter().all(|&b| b == 0) {
+                        s[7] = 1;
+                    }
+                    s.to_vec()
+                }
+            };
+            let now = der::now_unix();
+            let der = tsp::create_response(
+                &key,
+                &cert,
+                &req,
+                policy.as_deref(),
+                &serial_bytes,
+                now,
+                !no_certs,
+            )?;
+            write(&out, &der, force)?;
+            let resp = tsp::TspResponse::from_der(&der)?;
+            let info = resp.token_info.as_ref().unwrap();
+            println!("Time-stamp response created: {}", out.display());
+            println!("Policy     : {}", info.policy);
+            println!("Message imprint: {}", hex::encode_upper(&info.hashed_message));
+            println!("Serial     : {}", info.serial_hex());
+            println!("Gen time   : {}", tsp::format_time(info.gen_time));
+            if let Some(n) = &info.nonce {
+                println!("Nonce      : {}", hex::encode_upper(n));
+            }
+            println!("TSA        : {}", cert.subject.to_string_ldap());
+            Ok(())
+        }
     }
 }
 
@@ -1343,10 +1738,18 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             no_signing_time,
             no_signing_cert,
             cades_strict,
+            tsa_cert,
+            tsa_key,
             pem,
             signing_time,
             force,
         } => {
+            if tsa_cert.is_some() != tsa_key.is_some() {
+                return Err("--tsa-cert and --tsa-key must be specified together".into());
+            }
+            if tsa_cert.is_some() && no_attrs {
+                return Err("CAdES-T timestamp requires signedAttrs (do not combine with --no-attrs)".into());
+            }
             let key = load_key(&key, password)?;
             let cert = load_cert(&cert)?;
             let data = read(&file)?;
@@ -1359,7 +1762,14 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                 cades_strict,
                 signing_time,
             };
-            let cms = cms::sign(&key, &cert, &data, &opts)?;
+            let mut cms = cms::sign(&key, &cert, &data, &opts)?;
+            let mut cades_t = false;
+            if let (Some(tc), Some(tk)) = (&tsa_cert, &tsa_key) {
+                let tsa_cert_obj = load_cert(tc)?;
+                let tsa_key_obj = load_key(tk, password)?;
+                cms = cms::add_signature_timestamp(&cms, &tsa_key_obj, &tsa_cert_obj)?;
+                cades_t = true;
+            }
             if pem {
                 write(&out, pem::encode("CMS", &cms).as_bytes(), force)?;
             } else {
@@ -1370,7 +1780,13 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             println!(
                 "Format: CMS SignedData ({}, {}{})",
                 curve_name(key.curve),
-                if no_attrs { "no signedAttrs" } else { "CAdES-BES" },
+                if no_attrs {
+                    "no signedAttrs"
+                } else if cades_t {
+                    "CAdES-T"
+                } else {
+                    "CAdES-BES"
+                },
                 if detached { ", detached" } else { ", attached" }
             );
             println!("Output: {}", out.display());
@@ -1528,6 +1944,13 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                         println!("SignedAttrs: present (CAdES-BES)");
                     } else {
                         println!("SignedAttrs: absent (plain PKCS#7)");
+                    }
+                    if let Some(ts) = &r.timestamp {
+                        println!(
+                            "Timestamp : {} (TSA: {}, policy {}, serial {})",
+                            ts.gen_time_str, ts.tsa_subject, ts.policy, ts.serial
+                        );
+                        println!("Profile   : CAdES-T (signature timestamp present)");
                     }
                     if !ca_certs.is_empty() {
                         println!("Chain     : OK (trusted CA)");

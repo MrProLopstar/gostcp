@@ -15,6 +15,7 @@ pub const OID_ATTR_CONTENT_TYPE: &str = "1.2.840.113549.1.9.3";
 pub const OID_ATTR_MESSAGE_DIGEST: &str = "1.2.840.113549.1.9.4";
 pub const OID_ATTR_SIGNING_TIME: &str = "1.2.840.113549.1.9.5";
 pub const OID_ATTR_SIGNING_CERT_V2: &str = "1.2.840.113549.1.9.16.2.47";
+pub const OID_ATTR_SIGNATURE_TIMESTAMP: &str = "1.2.840.113549.1.9.16.2.14";
 
 #[derive(Clone, Debug)]
 pub struct SignOptions {
@@ -84,6 +85,18 @@ pub fn sign(
     data: &[u8],
     opts: &SignOptions,
 ) -> Result<Vec<u8>, String> {
+    sign_with_content_type(key, cert, data, OID_DATA, opts)
+}
+
+/// Create a CMS SignedData message with an explicit eContentType (used by
+/// RFC 3161 timestamp tokens, where the content type is id-ct-TSTInfo).
+pub fn sign_with_content_type(
+    key: &PrivateKey,
+    cert: &Certificate,
+    data: &[u8],
+    content_type: &str,
+    opts: &SignOptions,
+) -> Result<Vec<u8>, String> {
     if cert.public_key.curve != key.curve || cert.public_key != key.public_key() {
         return Err("certificate public key does not match private key".into());
     }
@@ -103,7 +116,10 @@ pub fn sign(
     } else {
         let mut attrs: Vec<Vec<u8>> = Vec::new();
         // content-type
-        attrs.push(attribute(OID_ATTR_CONTENT_TYPE, vec![der::oid(OID_DATA)]));
+        attrs.push(attribute(
+            OID_ATTR_CONTENT_TYPE,
+            vec![der::oid(content_type)],
+        ));
         // signing-time
         if opts.include_signing_time {
             let t = opts.signing_time.unwrap_or_else(der::now_unix);
@@ -137,10 +153,10 @@ pub fn sign(
     };
 
     let encap = if opts.detached {
-        der::seq(&[der::oid(OID_DATA)])
+        der::seq(&[der::oid(content_type)])
     } else {
         der::seq(&[
-            der::oid(OID_DATA),
+            der::oid(content_type),
             der::ctx(0, true, &der::octet_string(data)),
         ])
     };
@@ -163,6 +179,111 @@ pub fn sign(
     ]))
 }
 
+/// Add a CAdES-T signature timestamp (id-aa-signatureTimeStampToken) to the
+/// SignerInfo(s) of an existing CMS SignedData. The timestamp token is issued
+/// by the given TSA key/certificate over the SignerInfo signature value.
+pub fn add_signature_timestamp(
+    cms_der: &[u8],
+    tsa_key: &PrivateKey,
+    tsa_cert: &Certificate,
+) -> Result<Vec<u8>, String> {
+    if tsa_cert.public_key != tsa_key.public_key() {
+        return Err("CMS: TSA certificate does not match TSA private key".into());
+    }
+    let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
+    expect(outer, 0x30, "ContentInfo")?;
+    let ci = der::children(outer.content)?;
+    if ci.len() < 2 {
+        return Err("CMS: bad ContentInfo".into());
+    }
+    let content_type_oid = ci[0].full.to_vec();
+    if der::tlv_oid(ci[0])? != OID_SIGNED_DATA {
+        return Err("CMS: not SignedData".into());
+    }
+    let inner = expect(ci[1], 0xa0, "[0] EXPLICIT SignedData")?;
+    let sd_tlv = parse_one(inner.content)?;
+    expect(sd_tlv, 0x30, "SignedData")?;
+    let sd_children = der::children(sd_tlv.content)?;
+    if sd_children.is_empty() {
+        return Err("CMS: empty SignedData".into());
+    }
+    let last_idx = sd_children.len() - 1;
+    let si_set = expect(sd_children[last_idx], 0x31, "signerInfos")?;
+    let mut new_sis = Vec::new();
+    for si in der::children(si_set.content)? {
+        expect(si, 0x30, "SignerInfo")?;
+        let fields = der::children(si.content)?;
+        if fields.len() < 5 {
+            return Err("CMS: SignerInfo too short".into());
+        }
+        let digest_oid = {
+            let da = der::children(expect(fields[2], 0x30, "digestAlgorithm")?.content)?;
+            der::tlv_oid(*da.first().ok_or("CMS: empty digestAlgorithm")?)?
+        };
+        let alg = HashAlg::from_oid(&digest_oid)
+            .ok_or_else(|| format!("CMS: unsupported digest algorithm {}", digest_oid))?;
+        let mut sig_idx = None;
+        for (i, t) in fields.iter().enumerate() {
+            if t.tag == 0x04 && i > 0 && fields[i - 1].tag == 0x30 {
+                sig_idx = Some(i);
+            }
+        }
+        let sig_idx = sig_idx.ok_or("CMS: cannot locate SignerInfo signature")?;
+        let signature = fields[sig_idx].content.to_vec();
+        let digest = alg.digest(&signature);
+        let nonce = crate::tsp::random_nonce()?;
+        let req_der = crate::tsp::build_request(alg, &digest, None, Some(&nonce), false)?;
+        let req = crate::tsp::TspRequest::from_der(&req_der)?;
+        let mut serial = [0u8; 8];
+        getrandom::fill(&mut serial).map_err(|e| e.to_string())?;
+        serial[0] &= 0x7f;
+        if serial.iter().all(|&b| b == 0) {
+            serial[7] = 1;
+        }
+        let resp_der = crate::tsp::create_response(
+            tsa_key,
+            tsa_cert,
+            &req,
+            None,
+            &serial,
+            der::now_unix(),
+            true,
+        )?;
+        let resp = crate::tsp::TspResponse::from_der(&resp_der)?;
+        let token = resp.token.ok_or("TSP: response has no token")?;
+        let attr = der::seq(&[
+            der::oid(OID_ATTR_SIGNATURE_TIMESTAMP),
+            der::set(&[token]),
+        ]);
+        let mut attrs = Vec::new();
+        if let Some(next) = fields.get(sig_idx + 1) {
+            if next.tag == 0xa1 {
+                for a in der::children(next.content)? {
+                    attrs.push(a.full.to_vec());
+                }
+            }
+        }
+        attrs.push(attr);
+        attrs.sort();
+        let mut new_fields: Vec<Vec<u8>> = fields[..=sig_idx]
+            .iter()
+            .map(|t| t.full.to_vec())
+            .collect();
+        new_fields.push(tlv(0xa1, &der::concat(&attrs)));
+        new_sis.push(der::seq(&new_fields));
+    }
+    let mut new_sd_parts: Vec<Vec<u8>> = sd_children[..last_idx]
+        .iter()
+        .map(|t| t.full.to_vec())
+        .collect();
+    new_sd_parts.push(der::set(&new_sis));
+    let new_sd = der::seq(&new_sd_parts);
+    Ok(der::seq(&[
+        content_type_oid,
+        der::ctx(0, true, &new_sd),
+    ]))
+}
+
 // ---------------------------------------------------------------------------
 // Verification
 // ---------------------------------------------------------------------------
@@ -176,6 +297,17 @@ pub struct VerifyResult {
     pub has_signed_attrs: bool,
     pub signing_time: Option<String>,
     pub inside_content: bool,
+    /// CAdES-T signature timestamp (unsigned attribute), if present and valid.
+    pub timestamp: Option<SignatureTimestamp>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SignatureTimestamp {
+    pub gen_time: i64,
+    pub gen_time_str: String,
+    pub policy: String,
+    pub serial: String,
+    pub tsa_subject: String,
 }
 
 /// Extract the signed content from a CMS SignedData message (or return the
@@ -230,6 +362,17 @@ pub fn verify(
     detached_data: Option<&[u8]>,
     extra_certs: &[Certificate],
 ) -> Result<Vec<VerifyResult>, String> {
+    verify_with_content_type(cms_der, detached_data, extra_certs, Some(OID_DATA))
+}
+
+/// Like `verify`, but optionally requires a specific eContentType
+/// (`None` accepts any content type).
+pub fn verify_with_content_type(
+    cms_der: &[u8],
+    detached_data: Option<&[u8]>,
+    extra_certs: &[Certificate],
+    expected_content_type: Option<&str>,
+) -> Result<Vec<VerifyResult>, String> {
     let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
     expect(outer, 0x30, "ContentInfo")?;
     let ci = der::children(outer.content)?;
@@ -251,8 +394,13 @@ pub fn verify(
     let encap = expect(sd[2], 0x30, "EncapsulatedContentInfo")?;
     let encap_parts = der::children(encap.content)?;
     let econtent_type = der::tlv_oid(*encap_parts.first().ok_or("CMS: empty eContentInfo")?)?;
-    if econtent_type != OID_DATA {
-        return Err(format!("CMS: unsupported content type {}", econtent_type));
+    if let Some(expected) = expected_content_type {
+        if econtent_type != expected {
+            return Err(format!(
+                "CMS: unsupported content type {} (expected {})",
+                econtent_type, expected
+            ));
+        }
     }
     let embedded = if let Some(t) = encap_parts.get(1) {
         if t.tag == 0xa0 {
@@ -364,6 +512,9 @@ pub fn verify(
             "signature OCTET STRING",
         )?;
         let signature = sig_oct.content.to_vec();
+        idx += 1;
+        // unsignedAttrs [1] IMPLICIT SET OF Attribute (optional)
+        let unsigned_attrs_content = f.get(idx).filter(|t| t.tag == 0xa1).map(|t| t.content.to_vec());
 
         if !issuer_raw.is_empty() {
             if !certs.iter().any(|c| c.issuer.raw == issuer_raw && c.serial == serial) {
@@ -422,8 +573,11 @@ pub fn verify(
                     OID_ATTR_CONTENT_TYPE => {
                         if let Some(v) = first {
                             let ct = der::tlv_oid(v)?;
-                            if ct != OID_DATA {
-                                return Err(format!("CMS: signed content-type {} is not data", ct));
+                            if ct != econtent_type {
+                                return Err(format!(
+                                    "CMS: signed content-type {} does not match eContentType {}",
+                                    ct, econtent_type
+                                ));
                             }
                         }
                     }
@@ -463,6 +617,37 @@ pub fn verify(
             }
         }
 
+        // CAdES-T: signature-time-stamp unsigned attribute (timestamp token over
+        // the signature value). If present, it must be valid.
+        let mut timestamp = None;
+        if let Some(ua_content) = unsigned_attrs_content {
+            for attr in der::children(&ua_content)? {
+                let (oid, values) = parse_attribute_values(attr)?;
+                if oid != OID_ATTR_SIGNATURE_TIMESTAMP {
+                    continue;
+                }
+                let token = values
+                    .first()
+                    .ok_or("CMS: empty signature-time-stamp attribute")?;
+                let certs_owned: Vec<Certificate> =
+                    all_certs.iter().map(|c| (*c).clone()).collect();
+                let sig_digest = hash.digest(&signature);
+                let (info, tsa) = crate::tsp::verify_token_bytes(
+                    token.full,
+                    &certs_owned,
+                    Some((hash, sig_digest.as_slice())),
+                )
+                .map_err(|e| format!("CMS: invalid signature timestamp: {}", e))?;
+                timestamp = Some(SignatureTimestamp {
+                    gen_time: info.gen_time,
+                    gen_time_str: crate::tsp::format_time(info.gen_time),
+                    policy: info.policy.clone(),
+                    serial: info.serial_hex(),
+                    tsa_subject: tsa.subject.to_string_ldap(),
+                });
+            }
+        }
+
         results.push(VerifyResult {
             signer_subject: cert.subject.to_string_ldap(),
             signer_serial: cert.serial_hex(),
@@ -471,6 +656,7 @@ pub fn verify(
             has_signed_attrs,
             signing_time,
             inside_content,
+            timestamp,
         });
     }
     Ok(results)
@@ -978,5 +1164,37 @@ mod tests {
         let other_der = x509::create_self_signed(&other_key, "CN=Other CA, O=Example, C=RU", 30, true).unwrap();
         let other = Certificate::from_der(&other_der).unwrap();
         assert!(leaf.verify_issued_by(&other).is_err());
+    }
+
+    #[test]
+    fn cades_t_signature_timestamp() {
+        let (key, cert) = setup(Curve::P256A);
+        let tsa_key = PrivateKey::generate(Curve::P256A).unwrap();
+        let tsa_der =
+            x509::create_self_signed(&tsa_key, "CN=Test TSA, O=gostcp, C=RU", 30, false).unwrap();
+        let tsa_cert = Certificate::from_der(&tsa_der).unwrap();
+        let data = b"detached document with CAdES-T timestamp";
+        let opts = SignOptions {
+            detached: true,
+            ..SignOptions::default()
+        };
+        let cms_bes = sign(&key, &cert, data, &opts).unwrap();
+        let results = verify(&cms_bes, Some(data), &[]).unwrap();
+        assert!(results[0].timestamp.is_none());
+
+        let cms_t = add_signature_timestamp(&cms_bes, &tsa_key, &tsa_cert).unwrap();
+        let results = verify(&cms_t, Some(data), &[]).unwrap();
+        let ts = results[0].timestamp.as_ref().expect("timestamp present");
+        assert_eq!(ts.tsa_subject, tsa_cert.subject.to_string_ldap());
+        assert_eq!(ts.policy, crate::tsp::DEFAULT_POLICY);
+        assert!(ts.gen_time > 0);
+
+        // The outer CMS signature is still valid and the content is unchanged.
+        let content = extract_content(&cms_t, Some(data)).unwrap();
+        assert_eq!(content, data);
+
+        // A different TSA key must be rejected by add_signature_timestamp.
+        let other_key = PrivateKey::generate(Curve::P256A).unwrap();
+        assert!(add_signature_timestamp(&cms_bes, &other_key, &tsa_cert).is_err());
     }
 }

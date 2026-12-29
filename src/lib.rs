@@ -13,6 +13,7 @@ pub mod der;
 pub mod gost;
 pub mod pbes2;
 pub mod pem;
+pub mod pkcs11;
 pub mod pkcs12;
 pub mod pkcs8;
 pub mod tls;

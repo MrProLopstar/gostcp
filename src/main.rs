@@ -9,6 +9,7 @@ use gostcp::tsp;
 use gostcp::gost::curve::Curve;
 use gostcp::gost::{streebog256, streebog512, PrivateKey};
 use gostcp::pem;
+use gostcp::pkcs11;
 use gostcp::pkcs12;
 use gostcp::pkcs8;
 use gostcp::tls;
@@ -87,6 +88,9 @@ enum Commands {
     /// TLS 1.2 with GOST cipher suites (RFC 9189): client and echo server
     #[command(subcommand)]
     Tls(TlsCmd),
+    /// Work with PKCS#11 tokens/HSMs (Rutoken, JaCarta, etc.)
+    #[command(subcommand)]
+    Pkcs11(Pkcs11Cmd),
 }
 
 #[derive(Subcommand)]
@@ -235,6 +239,70 @@ enum TlsCmd {
         /// Socket read timeout in seconds
         #[arg(long, default_value_t = 30)]
         timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum Pkcs11Cmd {
+    /// List slots, tokens and mechanisms of a PKCS#11 module
+    Slots {
+        /// Path to PKCS#11 module (DLL/SO/dylib)
+        #[arg(long)]
+        module: PathBuf,
+        /// Only slots with a token present
+        #[arg(long)]
+        present_only: bool,
+    },
+    /// List certificates stored on a PKCS#11 token
+    Certs {
+        /// Path to PKCS#11 module (DLL/SO/dylib)
+        #[arg(long)]
+        module: PathBuf,
+        /// Slot ID (see `gostcp pkcs11 slots`)
+        #[arg(long)]
+        slot: u64,
+        /// User PIN (or GOSTCP_PKCS11_PIN)
+        #[arg(long, env = "GOSTCP_PKCS11_PIN", hide_env_values = true)]
+        pin: Option<String>,
+        /// Export certificates into this directory
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Export as DER instead of PEM
+        #[arg(long)]
+        der: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Sign data or a digest with a private key on a PKCS#11 token
+    Sign {
+        /// Path to PKCS#11 module (DLL/SO/dylib)
+        #[arg(long)]
+        module: PathBuf,
+        /// Slot ID (see `gostcp pkcs11 slots`)
+        #[arg(long)]
+        slot: u64,
+        /// User PIN (or GOSTCP_PKCS11_PIN)
+        #[arg(long, env = "GOSTCP_PKCS11_PIN", hide_env_values = true)]
+        pin: Option<String>,
+        /// Private key CKA_ID in hex
+        #[arg(long)]
+        id: Option<String>,
+        /// Private key CKA_LABEL
+        #[arg(long)]
+        label: Option<String>,
+        /// File with data to sign (for --mechanism gost256-hash/gost512-hash or raw digest)
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Digest in hex for raw mechanisms (gost256: 32 bytes, gost512: 64 bytes)
+        #[arg(long)]
+        digest: Option<String>,
+        /// Mechanism: gost256, gost512, gost256-hash, gost512-hash
+        #[arg(long, default_value = "gost256")]
+        mechanism: String,
+        #[arg(short, long, default_value = "signature.bin")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
     },
 }
 
@@ -801,6 +869,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Ocsp(cmd) => run_ocsp(cmd, pw),
         Commands::Tsp(cmd) => run_tsp(cmd, pw),
         Commands::Tls(cmd) => run_tls(cmd, pw),
+        Commands::Pkcs11(cmd) => run_pkcs11(cmd),
     }
 }
 
@@ -2712,6 +2781,236 @@ fn run_tls(cmd: TlsCmd, password: Option<&str>) -> Result<(), String> {
                         break;
                     }
                 }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_pkcs11(cmd: Pkcs11Cmd) -> Result<(), String> {
+    match cmd {
+        Pkcs11Cmd::Slots {
+            module,
+            present_only,
+        } => {
+            let module = pkcs11::Module::load(&module)?;
+            let info = module.info()?;
+            println!("Module    : {} {}", info.manufacturer, info.description);
+            println!("Cryptoki  : {}", info.cryptoki_version);
+            let slots = module.slots(present_only)?;
+            if slots.is_empty() {
+                println!("No slots found");
+                return Ok(());
+            }
+            for s in &slots {
+                println!("Slot {}  : {} ({})", s.id, s.description, s.manufacturer);
+                match &s.token {
+                    Some(t) => {
+                        println!(
+                            "  Token   : label='{}' serial='{}' model='{}' manufacturer='{}'",
+                            t.label, t.serial, t.model, t.manufacturer
+                        );
+                        println!("  Flags   : 0x{:x} ({})", t.flags, t.flags_text);
+                        println!("  PIN len : {}..{}", t.min_pin_len, t.max_pin_len);
+                        if s.mechanisms.is_empty() {
+                            println!("  Mechanisms: none reported");
+                        } else {
+                            println!("  Mechanisms ({}):", s.mechanisms.len());
+                            for m in &s.mechanisms {
+                                println!(
+                                    "    0x{:08x} {:<42} keys {}-{} flags {} (0x{:x})",
+                                    m.code,
+                                    m.name,
+                                    m.min_key_size,
+                                    m.max_key_size,
+                                    m.flags_text,
+                                    m.flags
+                                );
+                            }
+                        }
+                    }
+                    None => println!("  Token   : not present"),
+                }
+            }
+            Ok(())
+        }
+        Pkcs11Cmd::Certs {
+            module,
+            slot,
+            pin,
+            out,
+            der,
+            force,
+        } => {
+            let module = pkcs11::Module::load(&module)?;
+            let mut session = module.open_session(slot, true)?;
+            if let Some(pin) = pin.as_deref() {
+                session.login_user(pin)?;
+            }
+            let certs = session.list_certificates()?;
+            println!("Certificates on slot {}: {}", slot, certs.len());
+            if let Some(dir) = &out {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("{}: {}", dir.display(), e))?;
+            }
+            for (i, c) in certs.iter().enumerate() {
+                let id_hex = if c.id.is_empty() {
+                    "-".to_string()
+                } else {
+                    hex::encode_upper(&c.id)
+                };
+                println!();
+                println!("Certificate #{}", i + 1);
+                println!("  ID     : {}", id_hex);
+                println!("  Label  : {}", if c.label.is_empty() { "-" } else { &c.label });
+                if let Some(cert) = &c.certificate {
+                    println!("  Subject: {}", cert.subject.to_string_ldap());
+                    println!("  Issuer : {}", cert.issuer.to_string_ldap());
+                    println!("  Serial : {}", cert.serial_hex());
+                    println!("  Curve  : {}", cert.public_key.curve.short_name());
+                } else {
+                    println!("  X.509  : not parsed ({} raw bytes)", c.der.len());
+                }
+                if let Some(dir) = &out {
+                    let safe_id = if c.id.is_empty() {
+                        format!("{}", i + 1)
+                    } else {
+                        hex::encode(&c.id)
+                    };
+                    let ext = if der { "der" } else { "pem" };
+                    let path = dir.join(format!("cert-{}-{}.{}", i + 1, safe_id, ext));
+                    let bytes = if der {
+                        c.der.clone()
+                    } else {
+                        pem::encode("CERTIFICATE", &c.der).into_bytes()
+                    };
+                    write(&path, &bytes, force)?;
+                    println!("  Saved  : {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        Pkcs11Cmd::Sign {
+            module,
+            slot,
+            pin,
+            id,
+            label,
+            data,
+            digest,
+            mechanism,
+            out,
+            force,
+        } => {
+            let mech = match mechanism.to_ascii_lowercase().replace('_', "-").as_str() {
+                "gost256" | "gost3410" | "gost3410-256" => (
+                    pkcs11::CKM_GOSTR3410,
+                    Some(32usize),
+                    "CKM_GOSTR3410",
+                ),
+                "gost512" | "gost3410-512" => (
+                    pkcs11::CKM_GOSTR3410_512,
+                    Some(64usize),
+                    "CKM_GOSTR3410_512",
+                ),
+                "gost256-hash" | "gost3410-with-gost3411-2012-256" => (
+                    pkcs11::CKM_GOSTR3410_WITH_GOSTR3411_12_256,
+                    None,
+                    "CKM_GOSTR3410_WITH_GOSTR3411_2012_256",
+                ),
+                "gost512-hash" | "gost3410-with-gost3411-2012-512" => (
+                    pkcs11::CKM_GOSTR3410_WITH_GOSTR3411_12_512,
+                    None,
+                    "CKM_GOSTR3410_WITH_GOSTR3411_2012_512",
+                ),
+                _ => {
+                    return Err(
+                        "PKCS#11: unknown mechanism (use gost256, gost512, gost256-hash, gost512-hash)"
+                            .into(),
+                    )
+                }
+            };
+            let payload = match (data, digest) {
+                (Some(p), None) => {
+                    let b = read(&p)?;
+                    if let Some(exp) = mech.1 {
+                        if b.len() != exp {
+                            return Err(format!(
+                                "PKCS#11: {} requires a {}-byte digest (got {})",
+                                mech.2,
+                                exp,
+                                b.len()
+                            ));
+                        }
+                    }
+                    b
+                }
+                (None, Some(d)) => {
+                    let Some(exp) = mech.1 else {
+                        return Err(
+                            "PKCS#11: --digest is only for raw mechanisms gost256/gost512; use --data with hash mechanisms"
+                                .into(),
+                        );
+                    };
+                    let clean: String = d.chars().filter(|c| !c.is_whitespace()).collect();
+                    let b = hex::decode(&clean).map_err(|e| format!("bad --digest hex: {}", e))?;
+                    if b.len() != exp {
+                        return Err(format!(
+                            "PKCS#11: {} requires a {}-byte digest (got {})",
+                            mech.2,
+                            exp,
+                            b.len()
+                        ));
+                    }
+                    b
+                }
+                (Some(_), Some(_)) => {
+                    return Err("PKCS#11: use either --data or --digest, not both".into())
+                }
+                (None, None) => {
+                    return Err("PKCS#11: --data <file> or --digest <hex> is required".into())
+                }
+            };
+            let key_id = match id {
+                Some(s) => Some(
+                    hex::decode(s.trim()).map_err(|e| format!("bad --id hex: {}", e))?,
+                ),
+                None => None,
+            };
+            if key_id.is_none() && label.is_none() {
+                return Err("PKCS#11: --id <hex> or --label <name> is required".into());
+            }
+            let module = pkcs11::Module::load(&module)?;
+            let mut session = module.open_session(slot, true)?;
+            if let Some(pin) = pin.as_deref() {
+                session.login_user(pin)?;
+            }
+            let key = session
+                .find_private_key(key_id.as_deref(), label.as_deref())
+                .map_err(|e| {
+                    if pin.is_none() {
+                        format!(
+                            "{} (PIN may be required: use --pin or GOSTCP_PKCS11_PIN)",
+                            e
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+            if let Some(false) = pkcs11::private_key_can_sign(&session, key) {
+                return Err("PKCS#11: private key does not allow CKA_SIGN".into());
+            }
+            let sig = session.sign(key, mech.0, &payload)?;
+            write(&out, &sig, force)?;
+            println!("PKCS#11 signature: {}", out.display());
+            println!("Mechanism : {} (0x{:08x})", mech.2, mech.0);
+            println!("Key       : {}", key);
+            println!("Signature : {} bytes", sig.len());
+            if let Some(id) = &key_id {
+                println!("Key ID    : {}", hex::encode_upper(id));
+            }
+            if let Some(l) = &label {
+                println!("Key label : {}", l);
             }
             Ok(())
         }

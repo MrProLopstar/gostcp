@@ -265,6 +265,9 @@ try {
         foreach ($case in @(
             @{ Name = "256-bit (CryptoPro-A)"; Cert = "cert256.der"; Key = "key256.pem"; Tag = "cp-enc-256a" },
             @{ Name = "512-bit (paramSetA)"; Cert = "cert512.der"; Key = "key512.pem"; Tag = "cp-enc-512a" },
+            @{ Name = "256-bit TC26 paramSetA (Edwards form)"; Cert = "cert256ed.der"; Key = "key256ed.pem"; Tag = "cp-enc-256ed" },
+            @{ Name = "512-bit paramSetB"; Cert = "cert512b.der"; Key = "key512b.pem"; Tag = "cp-enc-512b" },
+            @{ Name = "512-bit paramSetC (Edwards form)"; Cert = "cert512c.der"; Key = "key512c.pem"; Tag = "cp-enc-512c" },
             @{ Name = "256-bit GOST R 34.10-2001 (legacy)"; Cert = "cert2001.der"; Key = "key2001.pem"; Tag = "cp-enc-2001" },
             @{ Name = "256-bit TC26 paramSetB"; Cert = "cert256b.der"; Key = "key256b.pem"; Tag = "cp-enc-256b" },
             @{ Name = "256-bit TC26 paramSetC"; Cert = "cert256c.der"; Key = "key256c.pem"; Tag = "cp-enc-256c" },

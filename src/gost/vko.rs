@@ -20,7 +20,14 @@ pub fn vko_point(
     if u.is_zero() {
         return Err("VKO: UKM is zero".into());
     }
-    let k = (&u * &priv_key.d) % &prm.q;
+    // RFC 7836 section 4.3: K = (m/q * UKM * x mod q) * Y, where m/q is the
+    // cofactor.  The Edwards curves (256ed, 512c) have cofactor 4; the other
+    // parameter sets used here have cofactor 1.
+    let cofactor = match priv_key.curve {
+        super::curve::Curve::P256Ed | super::curve::Curve::P512C => 4u32,
+        _ => 1u32,
+    };
+    let k = (BigUint::from(cofactor) * &u * &priv_key.d) % &prm.q;
     let point = point_mul(&k, &peer.point, &prm);
     if point.infinity {
         return Err("VKO: shared point is at infinity".into());

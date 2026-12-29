@@ -1,15 +1,19 @@
 [package]
 name = "gostcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
-description = "Open-source GOST cryptography toolkit: GOST R 34.10-2012, 34.11-2012, 34.12-2015, CMS (CAdES-BES, EnvelopedData), X.509. CryptoPro-compatible."
+description = "Open-source GOST cryptography toolkit: GOST R 34.10-2012, 34.11-2012, 34.12-2015, CMS (CAdES-BES, EnvelopedData), X.509, PKCS#12/PFX. CryptoPro-compatible."
 keywords = ["gost", "cryptography", "cades", "x509", "cryptopro"]
 categories = ["cryptography", "command-line-utilities"]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 streebog = "0.11"
+kuznyechik = "0.9"
+gost94 = "0.11"
+rc2 = "0.9"
+sha1 = "0.11"
 num-bigint = "0.4"
 num-traits = "0.2"
 getrandom = "0.3"

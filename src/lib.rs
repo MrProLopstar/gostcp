@@ -5,8 +5,11 @@
 //! wire-compatible with CryptoPro CSP.
 
 pub mod cms;
+pub mod cryptopro_keybag;
 pub mod der;
 pub mod gost;
+pub mod pbes2;
 pub mod pem;
+pub mod pkcs12;
 pub mod pkcs8;
 pub mod x509;

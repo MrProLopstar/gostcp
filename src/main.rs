@@ -5,10 +5,13 @@ use gostcp::gost::curve::Curve;
 use gostcp::gost::hash::HashAlg;
 use gostcp::gost::{streebog256, streebog512, PrivateKey};
 use gostcp::pem;
+use gostcp::pkcs12;
 use gostcp::pkcs8;
 use gostcp::x509::{self, Certificate, Name};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const DEFAULT_PBKDF2_ITERATIONS: u32 = 100_000;
 
 #[derive(Parser)]
 #[command(
@@ -18,6 +21,10 @@ use std::process::ExitCode;
     long_about = None
 )]
 struct Cli {
+    /// Password for encrypted private keys and PFX files
+    /// (can also be set via the GOSTCP_PASSWORD environment variable)
+    #[arg(long, global = true, env = "GOSTCP_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -31,9 +38,9 @@ enum Commands {
         alg512: bool,
         file: PathBuf,
     },
-    /// Generate a GOST R 34.10-2012 key pair (PKCS#8 PEM)
+    /// Generate a GOST R 34.10-2012 key pair (PKCS#8 PEM; password-protected if --password is set)
     Keygen {
-        /// Use the 512-bit curve (default: 256-bit)
+        /// Use the 512-bit paramSetA curve (default: 256a)
         #[arg(long = "512")]
         alg512: bool,
         /// Curve: 256a (CryptoPro-A, default), 256ed (TC26 paramSetA),
@@ -42,6 +49,9 @@ enum Commands {
         curve: Option<String>,
         #[arg(short, long, default_value = "key.pem")]
         out: PathBuf,
+        /// PBKDF2 iteration count for password-protected keys
+        #[arg(long, default_value_t = DEFAULT_PBKDF2_ITERATIONS)]
+        iterations: u32,
         /// Overwrite existing file
         #[arg(short, long)]
         force: bool,
@@ -51,9 +61,12 @@ enum Commands {
     /// Work with X.509 certificates
     #[command(subcommand)]
     Cert(CertCmd),
-    /// Create and verify CMS (CAdES) signatures
+    /// Create and verify CMS (CAdES) signatures and EnvelopedData
     #[command(subcommand)]
     Cms(CmsCmd),
+    /// Work with PKCS#12 (PFX) containers
+    #[command(subcommand)]
+    Pfx(PfxCmd),
 }
 
 #[derive(Subcommand)]
@@ -162,7 +175,7 @@ enum CmsCmd {
         /// Include issuerSerial in ESSCertIDv2 (strict CAdES)
         #[arg(long)]
         cades_strict: bool,
-        /// Write PEM ("PKCS7") instead of DER
+        /// Write PEM ("CMS") instead of DER
         #[arg(long)]
         pem: bool,
         /// Explicit signing time, unix seconds (default: now)
@@ -188,7 +201,7 @@ enum CmsCmd {
     /// Decrypt a CMS EnvelopedData file
     Decrypt {
         file: PathBuf,
-        /// Private key of the recipient (PKCS#8 PEM)
+        /// Private key of the recipient (PKCS#8 PEM; may be password-protected)
         #[arg(long)]
         key: PathBuf,
         #[arg(short, long, default_value = "decrypted.bin")]
@@ -218,6 +231,43 @@ enum CmsCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum PfxCmd {
+    /// Show certificates and keys stored in a PFX container
+    Info { file: PathBuf },
+    /// Extract the private key and/or certificates from a PFX container
+    Extract {
+        file: PathBuf,
+        /// Save the private key (PKCS#8 PEM, unencrypted)
+        #[arg(long)]
+        key_out: Option<PathBuf>,
+        /// Save certificate(s): PEM bundle, or the first certificate if --der
+        #[arg(long)]
+        cert_out: Option<PathBuf>,
+        /// Write the certificate as raw DER (only the first one)
+        #[arg(long)]
+        der: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Create a PFX container with a password-protected key (RFC 9548-style)
+    Export {
+        /// Private key to protect and store (optional: cert-only PFX)
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Certificate(s) to store (PEM or DER, can be repeated)
+        #[arg(long = "cert")]
+        cert: Vec<PathBuf>,
+        #[arg(short, long, default_value = "bundle.pfx")]
+        out: PathBuf,
+        /// PBKDF2 iteration count
+        #[arg(long, default_value_t = DEFAULT_PBKDF2_ITERATIONS)]
+        iterations: u32,
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -243,10 +293,10 @@ fn write(path: &Path, data: &[u8], force: bool) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
-fn load_key(path: &Path) -> Result<PrivateKey, String> {
+fn load_key(path: &Path, password: Option<&str>) -> Result<PrivateKey, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    pkcs8::key_from_pem(&text).map_err(|e| format!("{}: {}", path.display(), e))
+    pkcs8::key_from_pem_any(&text, password).map_err(|e| format!("{}: {}", path.display(), e))
 }
 
 fn load_cert(path: &Path) -> Result<Certificate, String> {
@@ -254,7 +304,25 @@ fn load_cert(path: &Path) -> Result<Certificate, String> {
     x509::load_cert(&data).map_err(|e| format!("{}: {}", path.display(), e))
 }
 
+/// Read a certificate as raw DER from a PEM or DER file (any certificate type).
+fn load_cert_der_any(path: &Path) -> Result<Vec<u8>, String> {
+    let data = read(path)?;
+    if data.starts_with(b"-----BEGIN") {
+        let text = std::str::from_utf8(&data).map_err(|_| "PEM: not UTF-8".to_string())?;
+        for (label, der) in pem::decode_all(text)? {
+            if label == "CERTIFICATE" {
+                return Ok(der);
+            }
+        }
+        Err(format!("{}: no CERTIFICATE block", path.display()))
+    } else {
+        Ok(data)
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    let password = cli.password.clone();
+    let pw = password.as_deref();
     match cli.command {
         Commands::Hash { alg512, file } => {
             let data = read(&file)?;
@@ -270,11 +338,12 @@ fn run(cli: Cli) -> Result<(), String> {
             alg512,
             curve,
             out,
+            iterations,
             force,
         } => {
             let curve = resolve_curve(curve.as_deref(), alg512)?;
             let key = PrivateKey::generate(curve)?;
-            let pem_text = pkcs8::key_to_pem(&key);
+            let pem_text = pkcs8::key_to_pem_protected(&key, pw, iterations)?;
             write(&out, pem_text.as_bytes(), force)?;
             let pk = key.public_key();
             println!(
@@ -283,19 +352,28 @@ fn run(cli: Cli) -> Result<(), String> {
                 curve.tc26_param_oid()
             );
             println!("Private key: {}", out.display());
+            if pw.is_some() {
+                println!(
+                    "Protection : password (PBES2, Kuznyechik CTR-ACPKM-OMAC, PBKDF2-HMAC-Streebog-512, {} iterations)",
+                    iterations
+                );
+            } else {
+                println!("Protection : none (plain PKCS#8 PEM; use --password to encrypt)");
+            }
             println!("Public key : {}", hex::encode(pk.to_bytes_le()));
             Ok(())
         }
         Commands::Pubkey { key } => {
-            let key = load_key(&key)?;
+            let key = load_key(&key, pw)?;
             let pk = key.public_key();
             println!("curve: {}", pk.curve.tc26_param_oid());
             println!("pubkey(hex): {}", hex::encode(pk.to_bytes_le()));
             print_pubkey_xy(&pk);
             Ok(())
         }
-        Commands::Cert(cmd) => run_cert(cmd),
-        Commands::Cms(cmd) => run_cms(cmd),
+        Commands::Cert(cmd) => run_cert(cmd, pw),
+        Commands::Cms(cmd) => run_cms(cmd, pw),
+        Commands::Pfx(cmd) => run_pfx(cmd, pw),
     }
 }
 
@@ -304,7 +382,7 @@ fn print_pubkey_xy(pk: &gostcp::gost::PublicKey) {
     println!("  Y = {}", pk.point.y.to_str_radix(16));
 }
 
-fn run_cert(cmd: CertCmd) -> Result<(), String> {
+fn run_cert(cmd: CertCmd, password: Option<&str>) -> Result<(), String> {
     match cmd {
         CertCmd::SelfSigned {
             key,
@@ -315,7 +393,7 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
             der,
             force,
         } => {
-            let key = load_key(&key)?;
+            let key = load_key(&key, password)?;
             let cert = x509::create_self_signed(&key, &dn, days, ca)?;
             if der {
                 write(&out, &cert, force)?;
@@ -344,14 +422,14 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
             force,
         } => {
             let ca_cert_obj = load_cert(&ca_cert)?;
-            let ca_key_obj = load_key(&ca_key)?;
+            let ca_key_obj = load_key(&ca_key, password)?;
             if !ca_cert_obj.is_ca {
                 return Err("issuer certificate is not a CA (basicConstraints CA:FALSE)".into());
             }
             if ca_cert_obj.public_key != ca_key_obj.public_key() {
                 return Err("CA certificate does not match CA private key".into());
             }
-            let subject_key_obj = load_key(&subject_key)?;
+            let subject_key_obj = load_key(&subject_key, password)?;
             let subject_pub = subject_key_obj.public_key();
             let subject_name = Name::from_string(&dn)?;
             let mut serial = [0u8; 16];
@@ -401,7 +479,7 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
             der,
             force,
         } => {
-            let key = load_key(&key)?;
+            let key = load_key(&key, password)?;
             let csr = x509::create_csr(&key, &dn)?;
             if der {
                 write(&out, &csr, force)?;
@@ -410,7 +488,11 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
             }
             println!("Created certificate request: {}", out.display());
             println!("Subject : {}", Name::from_string(&dn)?.to_string_ldap());
-            println!("Key     : GOST R 34.10-2012 ({}), curve {}", curve_name(key.curve), key.curve.tc26_param_oid());
+            println!(
+                "Key     : GOST R 34.10-2012 ({}), curve {}",
+                curve_name(key.curve),
+                key.curve.tc26_param_oid()
+            );
             Ok(())
         }
         CertCmd::Info { cert } => {
@@ -449,7 +531,11 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
             }
             Ok(())
         }
-        CertCmd::Verify { cert, issuer, ignore_expiry } => {
+        CertCmd::Verify {
+            cert,
+            issuer,
+            ignore_expiry,
+        } => {
             let cert = load_cert(&cert)?;
             let issuer_cert = match &issuer {
                 Some(p) => load_cert(p)?,
@@ -462,7 +548,10 @@ fn run_cert(cmd: CertCmd) -> Result<(), String> {
             println!("Signature   : OK");
             let now = der::now_unix();
             if cert.is_valid_at(now) {
-                println!("Validity    : OK ({} .. {})", cert.not_before_str, cert.not_after_str);
+                println!(
+                    "Validity    : OK ({} .. {})",
+                    cert.not_before_str, cert.not_after_str
+                );
             } else if ignore_expiry {
                 println!(
                     "Validity    : EXPIRED or not yet valid ({} .. {}), ignored",
@@ -509,7 +598,7 @@ fn sig_alg_name(oid: &str) -> &'static str {
     }
 }
 
-fn run_cms(cmd: CmsCmd) -> Result<(), String> {
+fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
     match cmd {
         CmsCmd::Sign {
             file,
@@ -526,7 +615,7 @@ fn run_cms(cmd: CmsCmd) -> Result<(), String> {
             signing_time,
             force,
         } => {
-            let key = load_key(&key)?;
+            let key = load_key(&key, password)?;
             let cert = load_cert(&cert)?;
             let data = read(&file)?;
             let opts = SignOptions {
@@ -573,13 +662,18 @@ fn run_cms(cmd: CmsCmd) -> Result<(), String> {
             println!("Encrypted: {}", file.display());
             println!("Recipient: {}", cert.subject.to_string_ldap());
             println!(
-                "Algorithm: CMS EnvelopedData, GOST 28147-89 CFB (param Z), CryptoPro key transport"
+                "Algorithm: CMS EnvelopedData, GOST 28147-89 CFB (CryptoPro-A), CryptoPro key transport"
             );
             println!("Output   : {}", out.display());
             Ok(())
         }
-        CmsCmd::Decrypt { file, key, out, force } => {
-            let key = load_key(&key)?;
+        CmsCmd::Decrypt {
+            file,
+            key,
+            out,
+            force,
+        } => {
+            let key = load_key(&key, password)?;
             let cms_data = pem::der_or_pem(&read(&file)?)?;
             let plaintext = cms::decrypt(&key, &cms_data)?;
             write(&out, &plaintext, force)?;
@@ -660,15 +754,131 @@ fn run_cms(cmd: CmsCmd) -> Result<(), String> {
     }
 }
 
+fn run_pfx(cmd: PfxCmd, password: Option<&str>) -> Result<(), String> {
+    match cmd {
+        PfxCmd::Info { file } => {
+            let pw = password.ok_or("PFX is password-protected: provide --password or GOSTCP_PASSWORD")?;
+            let contents = pkcs12::parse_pfx(&read(&file)?, pw)?;
+            println!("PFX: {}", file.display());
+            println!("Certificates: {}", contents.certs.len());
+            for (i, c) in contents.certs.iter().enumerate() {
+                match Certificate::from_der(c) {
+                    Ok(cert) => println!(
+                        "  [{}] {} (serial {}, {} bytes)",
+                        i + 1,
+                        cert.subject.to_string_ldap(),
+                        cert.serial_hex(),
+                        c.len()
+                    ),
+                    Err(_) => println!("  [{}] non-GOST / unparsed certificate ({} bytes)", i + 1, c.len()),
+                }
+            }
+            println!("Private keys: {}", contents.keys.len());
+            for (i, k) in contents.keys.iter().enumerate() {
+                println!(
+                    "  [{}] GOST R 34.10-2012 ({}-bit, curve {})",
+                    i + 1,
+                    k.curve.size() * 8,
+                    k.curve.tc26_param_oid()
+                );
+            }
+            Ok(())
+        }
+        PfxCmd::Extract {
+            file,
+            key_out,
+            cert_out,
+            der,
+            force,
+        } => {
+            if key_out.is_none() && cert_out.is_none() {
+                return Err("nothing to extract: pass --key-out and/or --cert-out".into());
+            }
+            let pw = password.ok_or("PFX is password-protected: provide --password or GOSTCP_PASSWORD")?;
+            let contents = pkcs12::parse_pfx(&read(&file)?, pw)?;
+            if let Some(kout) = &key_out {
+                let key = contents
+                    .keys
+                    .first()
+                    .ok_or("PFX contains no private key")?;
+                let text = pkcs8::key_to_pem(key);
+                write(kout, text.as_bytes(), force)?;
+                println!(
+                    "Private key saved: {} ({} bit, curve {})",
+                    kout.display(),
+                    key.curve.size() * 8,
+                    key.curve.tc26_param_oid()
+                );
+                if contents.keys.len() > 1 {
+                    println!(
+                        "Note: PFX contains {} keys; the first one was written",
+                        contents.keys.len()
+                    );
+                }
+            }
+            if let Some(cout) = &cert_out {
+                if contents.certs.is_empty() {
+                    return Err("PFX contains no certificates".into());
+                }
+                if der {
+                    write(cout, &contents.certs[0], force)?;
+                    println!("Certificate saved: {} (DER)", cout.display());
+                } else {
+                    let mut bundle = String::new();
+                    for c in &contents.certs {
+                        bundle.push_str(&pem::encode("CERTIFICATE", c));
+                    }
+                    write(cout, bundle.as_bytes(), force)?;
+                    println!(
+                        "Certificates saved: {} ({} in PEM)",
+                        cout.display(),
+                        contents.certs.len()
+                    );
+                }
+            }
+            println!("Contains {} certificate(s), {} private key(s)", contents.certs.len(), contents.keys.len());
+            Ok(())
+        }
+        PfxCmd::Export {
+            key,
+            cert,
+            out,
+            iterations,
+            force,
+        } => {
+            let pw = password.ok_or("PFX export needs a password: provide --password or GOSTCP_PASSWORD")?;
+            let key_obj = match &key {
+                Some(p) => Some(load_key(p, password)?),
+                None => None,
+            };
+            let mut certs = Vec::new();
+            for p in &cert {
+                certs.push(load_cert_der_any(p)?);
+            }
+            let pfx = pkcs12::create_pfx(key_obj.as_ref(), &certs, pw, iterations)?;
+            write(&out, &pfx, force)?;
+            println!("PFX created: {}", out.display());
+            println!(
+                "Contents  : {} certificate(s), {} private key(s)",
+                certs.len(),
+                if key_obj.is_some() { 1 } else { 0 }
+            );
+            println!(
+                "Protection: PBES2, Kuznyechik CTR-ACPKM-OMAC, PBKDF2-HMAC-Streebog-512 ({} iterations), HMAC-Streebog-512 MAC",
+                iterations
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Check that `cert` chains to one of `trusted` CAs (one intermediate allowed, or direct).
 fn verify_chain(cert: &Certificate, trusted: &[Certificate]) -> Result<(), String> {
     let current = cert.clone();
     for _depth in 0..8 {
         // Is current directly issued by a trusted CA?
         for ca in trusted {
-            if current.issuer.raw == ca.subject.raw
-                && current.verify_issued_by(ca).is_ok()
-            {
+            if current.issuer.raw == ca.subject.raw && current.verify_issued_by(ca).is_ok() {
                 return Ok(());
             }
         }

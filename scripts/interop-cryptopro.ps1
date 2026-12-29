@@ -76,6 +76,18 @@ function Run-Gost {
     if ($LASTEXITCODE -ne 0) { throw "gostcp failed ($LASTEXITCODE): $args" }
 }
 
+# Run gostcp and return its exit code (stderr is suppressed; no exception on failure).
+function Get-GostExitCode {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $exe @args 2>&1 | Out-Null
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Run-Csp {
     # csptest prints progress to stderr; Windows PowerShell 5.1 turns that into
     # a terminating error when ErrorActionPreference is Stop, so relax it here.
@@ -227,6 +239,28 @@ try {
     } else {
         Write-Host "`n(skipped CryptoPro encrypt -> gostcp decrypt; enable with -TestCryptoProEncrypt)"
     }
+
+    Write-Host "`n--- Password-protected keys and PFX ---"
+    Run-Gost keygen --password "test-pass" --iterations 1000 -o key-enc.pem --force
+    & $exe pubkey key-enc.pem --password "test-pass" | Out-Null
+    Check "encrypted PKCS#8 key opens with correct password" ($LASTEXITCODE -eq 0)
+    Check "encrypted PKCS#8 key is rejected without a password" ((Get-GostExitCode pubkey key-enc.pem) -ne 0)
+    Check "encrypted PKCS#8 key is rejected with a wrong password" ((Get-GostExitCode pubkey key-enc.pem --password "wrong-pass") -ne 0)
+
+    Run-Gost cert self-signed --key key-enc.pem --password "test-pass" --dn "CN=gostcp enc key, O=gostcp, C=RU" -o cert-enc.pem --force
+    Run-Gost cms sign message.txt --key key-enc.pem --password "test-pass" --cert cert-enc.pem -o sig-enc.p7s --force
+    & $exe cms verify sig-enc.p7s --quiet | Out-Null
+    Check "CMS sign with password-protected key and verify" ($LASTEXITCODE -eq 0)
+
+    Run-Gost pfx export --key key-enc.pem --password "test-pass" --cert cert-enc.pem -o test.pfx --iterations 1000 --force
+    & $exe pfx info test.pfx --password "test-pass" | Out-Null
+    Check "PFX export -> pfx info" ($LASTEXITCODE -eq 0)
+    Check "PFX with wrong password is rejected (MAC)" ((Get-GostExitCode pfx info test.pfx --password "wrong-pass") -ne 0)
+    Run-Gost pfx extract test.pfx --password "test-pass" --key-out pfx-key.pem --cert-out pfx-cert.pem --force
+    Check "PFX extract produces key and certificate" ((Test-Path pfx-key.pem) -and (Test-Path pfx-cert.pem))
+    Run-Gost cms sign message.txt --key pfx-key.pem --cert pfx-cert.pem -o sig-pfx.p7s --force
+    & $exe cms verify sig-pfx.p7s --quiet | Out-Null
+    Check "CMS sign with key extracted from PFX and verify" ($LASTEXITCODE -eq 0)
 }
 finally {
     Pop-Location

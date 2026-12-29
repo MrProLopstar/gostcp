@@ -3,6 +3,8 @@
 pub mod curve;
 pub mod gost89;
 pub mod hash;
+pub mod hmac;
+pub mod kuznyechik;
 pub mod sign;
 pub mod vko;
 

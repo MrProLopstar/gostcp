@@ -3,12 +3,12 @@
 **Открытая бесплатная реализация ГОСТ-криптографии на Rust, совместимая с КриптоПро CSP.**
 
 `gostcp` — библиотека и кроссплатформенный CLI: ГОСТ Р 34.10-2012 (ЭП), ГОСТ Р 34.11-2012 (Стрибог),
-ГОСТ 28147-89 / ГОСТ Р 34.12-2015 (блочное шифрование, MAC, key wrap), VKO, CMS-подписи (CAdES-BES),
-CMS-шифрование (EnvelopedData), сертификаты X.509 и запросы PKCS#10. Всё написано на чистом Rust,
-без проприетарных библиотек. Результаты проверяются (и создаются обратно) установленным
-КриптоПро CSP 5.0.
+ГОСТ 28147-89 / ГОСТ Р 34.12-2015 (Кузнечик, блочное шифрование, MAC, key wrap), VKO, CMS-подписи
+(CAdES-BES), CMS-шифрование (EnvelopedData), сертификаты X.509, запросы PKCS#10, защита ключей
+паролем (PBES2/PBKDF2, RFC 9337) и контейнеры PKCS#12/PFX (RFC 9548 и импорт PFX КриптоПро CSP).
+Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.2.0 (ядро + CMS-шифрование)**. Лицензия: **MIT**.
+Статус: **v0.3.0 (ядро + CMS + PFX)**. Лицензия: **MIT**.
 
 ---
 
@@ -17,80 +17,95 @@ CMS-шифрование (EnvelopedData), сертификаты X.509 и зап
 | Возможность | Команды |
 |---|---|
 | Стрибог-256 / Стрибог-512 | `gostcp hash`, `gostcp hash --512` |
-| Ключи ГОСТ Р 34.10-2012 на 5 кривых: `256a` (CryptoPro-A), `256ed` (TC26 paramSetA / Edwards), `512a`, `512b`, `512c` | `gostcp keygen [--curve 256a\|256ed\|512a\|512b\|512c]`, `gostcp pubkey` |
-| Сертификаты X.509 v3: самоподписанные (CA и leaf), выпуск через CA | `gostcp cert self-signed`, `gostcp cert issue` |
-| Запросы PKCS#10 (CSR) | `gostcp cert csr` |
+| Ключи ГОСТ Р 34.10-2012 на 5 кривых: `256a` (CryptoPro-A), `256ed` (TC26 paramSetA / Edwards), `512a`, `512b`, `512c` | `gostcp keygen [--curve ...]`, `gostcp pubkey` |
+| Защита приватного ключа паролем: PKCS#8 `EncryptedPrivateKeyInfo`, PBES2 + Кузнечик CTR-ACPKM-OMAC + PBKDF2-HMAC-Streebog-512 | `gostcp keygen --password ...`, `--password` у остальных команд, `GOSTCP_PASSWORD` |
+| Сертификаты X.509 v3: самоподписанные (CA и leaf), выпуск через CA, CSR (PKCS#10) | `gostcp cert self-signed`, `issue`, `csr` |
 | Разбор и проверка подписи сертификата | `gostcp cert info`, `gostcp cert verify` |
-| CMS SignedData (CAdES-BES): вложенная и отсоединённая подпись | `gostcp cms sign`, `gostcp cms verify` |
-| Атрибуты: `content-type`, `message-digest`, `signing-time`, `signingCertificateV2` (+`issuerSerial` в `--cades-strict`), обычный PKCS#7 без атрибутов (`--no-attrs`) | `gostcp cms sign` |
-| Проверка подписи, поиск сертификата подписанта, проверка цепочки до доверенного CA | `gostcp cms verify --ca` |
-| Проверка CMS по профилю TC26 (R 1323565.1.023): `signatureAlgorithm` = OID ключа, Edwards-сертификаты | `gostcp cms verify` |
-| CMS EnvelopedData: шифрование на сертификат получателя и расшифровка (KeyTransRecipientInfo + GOST_KEY_TRANSPORT, VKO, key wrap, ГОСТ 28147-89 CFB) | `gostcp cms encrypt`, `gostcp cms decrypt` |
+| CMS SignedData (CAdES-BES): вложенная и отсоединённая подпись, `--cades-strict`, `--no-attrs` | `gostcp cms sign`, `gostcp cms verify` |
+| Проверка подписи, поиск сертификата подписанта, проверка цепочки до доверенного CA, TC26-профиль (R 1323565.1.023) | `gostcp cms verify` |
+| CMS EnvelopedData (CryptoPro key transport, VKO, key wrap, ГОСТ 28147-89 CFB) | `gostcp cms encrypt`, `gostcp cms decrypt` |
+| PBES2 / PBKDF2-HMAC-Streebog / KDF_TREE / Кузнечик CTR-ACPKM(-OMAC) / HMAC-Стрибог / ГОСТ Р 34.11-94 | библиотека `gostcp::gost::{hmac,kuznyechik}`, `gostcp::pbes2` |
+| PKCS#12/PFX: создание, просмотр, извлечение ключа и сертификатов; чтение PFX КриптоПро CSP (legacy keybag `1.2.840.113549.1.12.1.80` + RC2-40-CBC cert bags) | `gostcp pfx export`, `gostcp pfx info`, `gostcp pfx extract` |
 
-### Проверено на реальном КриптоПро CSP 5.0 — 28/28 PASS
+### Проверено эталонными векторами и реальным КриптоПро CSP
 
-Скрипт `scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`:
-
-- КриптоПро проверяет наши сертификаты 256a, 512a, CA, leaf от нашего CA, **256ed, 512b, 512c** (`csptest -rc`) и подпись PKCS#10 (`csptest -rc -req`);
-- КриптоПро проверяет наши CMS-подписи: attached/detached 256a, `--cades-strict`, attached/detached 512a, подпись сертификатом от CA, plain PKCS#7 `--no-attrs`, а также подписи на **256ed, 512b, 512c** (`csptest -sfsign -verify`);
-- хеши Стрибог-256 и Стрибог-512 побайтово совпадают с КриптоПро (`csptest -hash -alg GOST12_256 / GOST12_512`);
-- **шифрование**: КриптоПро шифрует файл на наши сертификаты 256a и 512a (`csptest -sfenc -encrypt`), а `gostcp cms decrypt` успешно расшифровывает результат; наш конверт EnvelopedData имеет ту же ASN.1-структуру, что и конверт КриптоПро (KeyTransRecipientInfo без тега CHOICE, `GOST_KEY_TRANSPORT` с определёнными длинами, content cipher `1.2.643.2.2.21` + `GOST_CIPHER_PARAMS` с CryptoPro-A);
-- обратная проверка подписи: `gostcp cert verify` проверил подпись реального сертификата, выпущенного УЦ ФНС (сертификат создан КриптоПро);
-- `gostcp cms verify` проверяет CMS-подписи из тестового набора gost-engine `tcl_tests/tc26_cms` (`signed_a111.pem` — 512 бит, `signed_a121.pem` — 256 бит Edwards/TC26 paramSetA).
+- **RFC 9548, приложение A.2** (PFX с ключом под PBES2/Kuznyechik CTR-ACPKM-OMAC, PBKDF2-HMAC-Streebog-512 и MAC HMAC-Streebog-512):
+  `gostcp pfx` восстанавливает из примера ровно тестовый ключ и сертификат; неверный пароль отклоняется по MAC. Тест `pkcs12::tests::rfc9548_a2_example`.
+- **RFC 9337, приложение A** (PBKDF2-HMAC-Streebog-512, c=1, 2, 4096) — совпадает.
+- **RFC 7836** (HMAC-Стрибог-256/512, KDF_GOSTR3411_2012_256, KDF_TREE, VKO на 512 paramSetA) — совпадает.
+- **ГОСТ Р 34.12-2015** (Кузнечик/Магма), **RFC 7836 B.11** (ECB + MAC), **RFC 9189 A.2.2** (CryptoPro key wrap) — совпадает.
+- **ГОСТ Р 34.11-94** — совпадает с `csptest -hash -alg GOST94_256`.
+- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **36/36 PASS**:
+  - КриптоПро проверяет наши сертификаты 256a, 512a, CA, leaf от нашего CA, 256ed, 512b, 512c (`-rc`) и подпись PKCS#10 (`-rc -req`);
+  - КриптоПро проверяет наши CMS-подписи: attached/detached 256a, `--cades-strict`, attached/detached 512a, сертификат от CA, plain PKCS#7 `--no-attrs`, подписи на 256ed, 512b, 512c (`-sfsign -verify`);
+  - хеши Стрибог-256/512 совпадают с `csptest -hash -alg GOST12_256/512`;
+  - **шифрование**: КриптоПро шифрует файл на наши сертификаты 256a и 512a (`csptest -sfenc -encrypt`), `gostcp cms decrypt` расшифровывает результат; наш конверт EnvelopedData по ASN.1 совпадает с конвертом КриптоПро;
+  - `gostcp cms verify` проверяет TC26 CMS-примеры из gost-engine (`signed_a111.pem` 512 бит и `signed_a121.pem` 256 бит Edwards);
+  - сценарии с парольной защитой ключей и PFX (round-trip).
 
 ## Чего пока нет
 
 Честный список, чтобы не было ложных ожиданий:
 
-- **PKCS#12 / PFX** — чтение/экспорт контейнеров УКЭП (PBES2/ГОСТ, legacy GOST PBE, MAC);
-- **шифрование приватных ключей паролем** (сейчас PKCS#8 PEM хранится в открытом виде — берегите файл ключа);
-- шифрование CMS для Edwards-кривых (`256ed`, `512c`): наш конверт формируется и расшифровывается `gostcp`, но побайтовая кросс-проверка с КриптоПро для них не пройдена (у КриптоПро свой вариант VKO для Edwards-форм);
-- CMS-шифрование с несколькими получателями (структура поддерживает, CLI пока одного), KeyAgreeRecipientInfo / kexp15 (TC26-конверты `encrypted_*.pem` из gost-engine), ГОСТ Р 34.10-2001 / 34.11-94;
-- 256 `paramSetB/C/D`; поддержка ГОСТ 28147-89 только с S-box CryptoPro-A и TC26 param Z;
+- **Импорт PFX КриптоПро** реализован по проверенному декодеру gost-engine (`gost_cryptopro_keybag.c`) и покрыт синтетическим тестом, но в этом репозитории ещё не проверялся на реальном PFX, экспортированном `certmgr -export -pfx`; **экспорт PFX в формате, который примет КриптоПро CSP**, не проверялся (наш экспорт — RFC 9548-стиль, читается `gostcp` и должен читаться OpenSSL+gost-engine);
+- **MAC legacy-PFX** (SHA-1 / ГОСТ Р 34.11-94 в `MacData`) при импорте не проверяется — поддерживается только HMAC-Streebog-512 (RFC 9548); целостность ключа КриптоПро подтверждается только разбором PKCS#8 и MAC обёртки CEK не проверяется (как и в gost-engine);
+- **Кузнечик CTR-ACPKM-OMAC** реализован; **Магма CTR-ACPKM** — нет (поэтому пример RFC 9548 A.3 с Магмой и часть TC26-конвертов не читаются);
+- ГОСТ Р 34.10-2001 / 34.11-94 ключи и подписи не поддерживаются (ГОСТ94 используется только как хеш в KDF CryptoPro PFX);
+- шифрование CMS для Edwards-кривых (`256ed`, `512c`): наш конверт формируется и расшифровывается `gostcp`, но кросс-проверка с КриптоПро для них не пройдена (у КриптоПро свой вариант VKO для Edwards-форм);
+- CMS-шифрование с несколькими получателями (структура поддерживает, CLI пока одного), KeyAgreeRecipientInfo / kexp15, 256 paramSetB/C/D;
 - CRL/OCSP, метки времени (CAdES-T), CAdES-X/LT/A, архивы ASiC, XMLDSig, S/MIME-обвязка;
-- **constant-time** арифметика: сейчас используется `num-bigint` (удобно и понятно, но не защищено от тайминг-атак);
+- **constant-time** арифметика: сейчас `num-bigint` (не защищено от тайминг-атак);
 - ГОСТ TLS, PKCS#11 (токены), Windows CNG/CryptoAPI-провайдер, браузерный плагин.
 
 ## Сборка и тесты
 
 ```powershell
 cargo build --release        # бинарник: target\release\gostcp.exe
-cargo test                   # 23 юнит-теста (включая векторы RFC 7836, RFC 9189, ГОСТ Р 34.12-2015)
-pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 28 кросс-проверок с КриптоПро
+cargo test                   # 36 тестов в debug (тест RFC 9548 A.2 помечен ignored из-за скорости)
+cargo test --release         # все 37 тестов, ~1.3 с
+pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 36 кросс-проверок с КриптоПро
 ```
 
 Для скрипта нужен установленный КриптоПро CSP (`csptest.exe`, путь по умолчанию
 `C:\Program Files\Crypto Pro\CSP\csptest.exe`, можно передать `-CspTest`). По умолчанию используются
-только файловые неинтерактивные режимы (`-rc`, `-sfsign -verify`, `-hash`): контейнеры не создаются,
-окна не открываются, ключи пользователя не затрагиваются. Флаг `-TestCryptoProEncrypt` дополнительно
-запускает `-sfenc -encrypt`: публичные тестовые сертификаты временно импортируются в
+только файловые неинтерактивные режимы (`-rc`, `-sfsign -verify`, `-hash`). Флаг `-TestCryptoProEncrypt`
+дополнительно запускает `-sfenc -encrypt`: публичные тестовые сертификаты временно импортируются в
 `Cert:\CurrentUser\My` и удаляются в блоке `finally`.
 
 ## Быстрый старт
 
 ```powershell
-# 1. Ключ и самоподписанный сертификат
+# 1. Ключ (в т.ч. защищённый паролем) и самоподписанный сертификат
 gostcp keygen -o key.pem
-gostcp keygen --512 -o key512.pem
-gostcp keygen --curve 256ed -o key256ed.pem      # TC26 paramSetA (Edwards-форма); также 512b, 512c
-gostcp cert self-signed --key key.pem --dn "CN=Иван Петров, O=ООО Ромашка, C=RU" -o cert.pem
+gostcp keygen --password "мой пароль" -o key-enc.pem
+gostcp keygen --curve 256ed -o key256ed.pem            # также 512a, 512b, 512c
+gostcp cert self-signed --key key-enc.pem --password "мой пароль" --dn "CN=Иван Петров, O=ООО Ромашка, C=RU" -o cert.pem
 
-# 2. Подпись документа (CAdES-BES, вложенная) и проверка
-gostcp cms sign doc.pdf --key key.pem --cert cert.pem -o doc.pdf.sig
+# 2. Подпись документа (CAdES-BES) и проверка
+gostcp cms sign doc.pdf --key key-enc.pem --password "мой пароль" --cert cert.pem -o doc.pdf.sig
 gostcp cms verify doc.pdf.sig
 
 # 3. Отсоединённая подпись
-gostcp cms sign doc.pdf --key key.pem --cert cert.pem --detached -o doc.pdf.sig
+gostcp cms sign doc.pdf --key key-enc.pem --password "мой пароль" --cert cert.pem --detached -o doc.pdf.sig
 gostcp cms verify doc.pdf.sig --detached doc.pdf
 
 # 4. Шифрование на сертификат получателя и расшифровка
 gostcp cms encrypt doc.pdf --recipient cert.pem -o doc.pdf.enc
-gostcp cms decrypt doc.pdf.enc --key key.pem -o doc.pdf
+gostcp cms decrypt doc.pdf.enc --key key-enc.pem --password "мой пароль" -o doc.pdf
 
-# 5. Хеши
+# 5. PFX (PKCS#12)
+gostcp pfx export --key key-enc.pem --password "мой пароль" --cert cert.pem -o bundle.pfx
+gostcp pfx info bundle.pfx --password "мой пароль"
+gostcp pfx extract bundle.pfx --password "мой пароль" --key-out key-out.pem --cert-out cert-out.pem
+
+# 6. Хеши
 gostcp hash doc.pdf
 gostcp hash --512 doc.pdf
 ```
+
+Пароль можно не указывать в командной строке (чтобы он не попал в историю), а задать переменной
+окружения `GOSTCP_PASSWORD`. Команды, читающие приватный ключ и PFX, используют глобальный
+`--password` / `GOSTCP_PASSWORD`.
 
 ### Свой мини-CA и CSR
 
@@ -104,103 +119,113 @@ gostcp cms sign doc.pdf --key leaf.key --cert leaf.pem -o doc.pdf.sig
 gostcp cms verify doc.pdf.sig --ca ca.pem
 ```
 
-Полезные флаги:
+Флаги:
 
 - `cms sign`: `--detached`, `--pem`, `--no-certs`, `--no-attrs`, `--no-signing-time`, `--no-signing-cert`, `--cades-strict`, `--signing-time <unix>`.
-- `cms verify`: `--detached <file>`, `--ca <cert>` (можно несколько), `--cert <cert>` (доп. сертификаты для поиска подписанта), `--ignore-expiry`, `--quiet`.
-- `cms encrypt/decrypt`: `--pem` (вывод PEM), `--recipient`, `--key`, `-o`.
+- `cms verify`: `--detached <file>`, `--ca <cert>` (можно несколько), `--cert <cert>`, `--ignore-expiry`, `--quiet`.
+- `cms encrypt/decrypt`: `--pem`, `--recipient`, `--key`, `-o`.
 - `cert self-signed/issue/csr`: `--der` — вывести DER вместо PEM.
+- `keygen`/`pfx export`: `--iterations N` (PBKDF2, по умолчанию 100 000).
+- `pfx extract`: `--key-out`, `--cert-out`, `--der`.
 
-## Совместимость с КриптоПро: что важно знать
+## Совместимость с КриптоПро и форматы
 
-Детали форматов, на которых мы спотыкались при сверке с CSP (всё проверено экспериментально):
+Детали, проверенные экспериментально:
 
-- **Ключи и подписи.** Приватный скаляр — little-endian (32/64 байта). Публичный ключ — `x_le || y_le`
-  (64/128 байт), уже в координатах Вейерштрасса. Подпись — `s_be || r_be` (по 32/64 байта, big-endian),
-  хеш при подписи трактуется как little-endian целое.
-- **SubjectPublicKeyInfo.** В `subjectPublicKey` (BIT STRING) лежит DER-обёртка `OCTET STRING`,
-  внутри — `x_le || y_le`. Если положить ключ «голым» в BIT STRING, КриптоПро не декодирует.
-- **Кривые и OID.** `256a` (CryptoPro-A) кодируется OID `1.2.643.2.2.35.1` — это legacy-форма
-  Вейерштрасса, которую КриптоПро использует для 256-битных ключей 2012 года. `256ed` — это
-  `id-tc26-gost-3410-2012-256-paramSetA` (`1.2.643.7.1.2.1.1.1`), twisted Edwards-кривая из RFC 7836,
-  которую мы считаем в её бирационально эквивалентной форме Вейерштрасса (`a = C217…7335`,
-  `b = 295F…9513`, `q = 4000…0C67`). 512-битные: `512a` = `1.2.643.7.1.2.1.2.1`, `512b` = `…2.2`,
-  `512c` = `…2.3`.
-- **AlgorithmIdentifier.** В `signatureAlgorithm` сертификата и CSR параметры отсутствуют
-  (`SEQUENCE { OID }`), как у КриптоПро. В CMS у `digestAlgorithm`/`signatureAlgorithm` — `NULL`.
-  В TC26 CMS `signatureAlgorithm` содержит OID ключа (`1.2.643.7.1.1.1.1/.2`) вместо combined OID —
-  наш верификатор принимает оба варианта.
-- **CMS-подпись.** `SignerInfo` v1 с `IssuerAndSerialNumber`, `SignedData` v1, `eContentType = id-data`,
-  `signedAttrs` DER-отсортированы (SET OF), подпись считается по полному DER `SET` атрибутов (тег `0x31`).
-  `ESSCertIDv2.certHash` — Стрибог-256/512 от DER сертификата, `hashAlgorithm` задан явно.
-- **CMS-шифрование (EnvelopedData).** `RecipientInfo` — untagged `SEQUENCE` (KeyTransRecipientInfo
-  v0, `IssuerAndSerialNumber`), `keyEncryptionAlgorithm` = OID ключа получателя + `GOSTKeyParams`
-  (OID кривой + OID хеша). В `encryptedKey` (OCTET STRING) — DER `GOST_KEY_TRANSPORT`:
-  `key_info { encrypted_key(32), imit(4) }` + `[0] key_agreement_info { cipher = id-tc26-gost-28147-param-Z,
-  ephem_key [0] IMPLICIT SPKI, eph_iv(8) }`. Общий ключ: VKO (RFC 7836) на временном и получателе,
-  Streebog-256 от `x_le || y_le`; обёртка ключа — RFC 4357 6.3 (диверсификация + ГОСТ 28147-89 ECB + MAC),
-  S-box param Z. Контент: `contentEncryptionAlgorithm = GOST 28147-89 (1.2.643.2.2.21)` +
-  `GOST_CIPHER_PARAMS { iv(8), id-Gost28147-89-CryptoPro-A-ParamSet }`, режим CFB с key meshing каждые
-  1024 байта. Наш декодер также принимает BER с неопределёнными длинами (как у gost-engine) и S-box
-  param Z в контенте.
-- **Ограничение по TC26 CMS.** Сертификаты и CMS из тестов gost-engine (`tcl_tests/tc26_cms/*`,
-  OID `1.2.643.7.1.2.1.1.1`) читаются и проверяются (подписи 512 и 256 Edwards). CMS-шифрование
-  из того же набора (`kexp15`/`KeyAgreeRecipientInfo`) пока не поддерживается.
+- **Ключи и подписи.** Приватный скаляр — little-endian (32/64 байта). Публичный ключ — `x_le || y_le`.
+  Подпись — `s_be || r_be`; хеш при подписи трактуется как little-endian целое.
+- **SubjectPublicKeyInfo.** В `subjectPublicKey` (BIT STRING) лежит DER-обёртка `OCTET STRING`
+  с `x_le || y_le`. Алгоритм: `SEQUENCE { OID ключа, SEQUENCE { OID кривой, OID хеша } }`.
+- **Кривые и OID.** `256a` — CryptoPro-A, OID `1.2.643.2.2.35.1`; `256ed` — TC26 paramSetA
+  (`1.2.643.7.1.2.1.1.1`, Edwards-кривая RFC 7836 в форме Вейерштрасса); `512a/b/c` —
+  `1.2.643.7.1.2.1.2.1/.2/.3`.
+- **AlgorithmIdentifier.** В `signatureAlgorithm` сертификата/CSR параметры отсутствуют; в CMS у
+  `digestAlgorithm`/`signatureAlgorithm` — `NULL`; в TC26 CMS `signatureAlgorithm` содержит OID ключа
+  (`1.2.643.7.1.1.1.1/.2`) — верификатор принимает оба варианта.
+- **CMS SignedData.** `SignerInfo` v1, `IssuerAndSerialNumber`, `signedAttrs` — DER-сортированный SET OF,
+  подпись по полному DER `SET` (тег `0x31`), `ESSCertIDv2.certHash` — Стрибог-256/512 от DER сертификата.
+- **CMS EnvelopedData.** `RecipientInfo` — untagged `SEQUENCE` (KeyTransRecipientInfo v0), `keyEncryptionAlgorithm`
+  = OID ключа + `GOSTKeyParams`; `encryptedKey` = DER `GOST_KEY_TRANSPORT` (`encrypted_key(32)`, `imit(4)`,
+  `cipher = id-tc26-gost-28147-param-Z`, `ephem_key` — SPKI временного ключа, `eph_iv(8)`). Общий ключ —
+  VKO (RFC 7836), Streebog-256 от `x_le||y_le`; обёртка ключа — RFC 4357 6.3 (диверсификация + ГОСТ 28147-89
+  ECB + MAC). Контент — ГОСТ 28147-89 CFB с key meshing каждые 1024 байта, `GOST_CIPHER_PARAMS { iv(8),
+  id-Gost28147-89-CryptoPro-A-ParamSet }`. Декодер также принимает BER indefinite length и param Z.
+- **Защита ключей паролем (RFC 9337).** `EncryptedPrivateKeyInfo` → PBES2: PBKDF2-HMAC-Streebog-512
+  (`salt` 8–32 байта, итерации, PRF OID `1.2.643.7.1.1.4.2`), шифр `kuznyechik-ctr-acpkm-omac`
+  (`1.2.643.7.1.1.5.2.2`) с `ukm` 16 байт (IV 8 байт || seed 8 байт), key = PBKDF2(..., 32),
+  `K1||K2 = KDF_TREE(key, "kdf tree", seed, R=1, L=512)`, шифртекст = CTR-ACPKM(`K1`, `plaintext || OMAC(K2, plaintext)`),
+  секция ACPKM 4096 байт.
+- **PKCS#12/PFX (RFC 9548).** `version 3`, `authSafe` (ContentInfo data с AuthenticatedSafe),
+  `MacData`: HMAC-Streebog-512 (`OID 1.2.643.7.1.1.2.3`) от `authSafe.content`, ключ = последние 32 байта
+  `PBKDF2-HMAC-Streebog-512(password_utf8, salt, iters, 96)`. Сертификаты и ключ — `certBag` и
+  `pkcs8ShroudedKeyBag` (PBES2/Kuznyechik).
+- **PFX КриптоПро CSP (импорт).** `pkcs8ShroudedKeyBag` с `AlgorithmIdentifier = OID 1.2.840.113549.1.12.1.80`,
+  params `SEQUENCE { salt(16), iters(2000) }`: K = итерированный ГОСТ Р 34.11-94 над `UTF-16LE(password) || salt || BE16(i)`;
+  CFB-дешифрование (ГОСТ 28147-89, S-box CryptoPro-A, IV = salt[0..8]) → `CPBlob` (payload, magic `46 AA` = 256 бит /
+  `42 AA` = 512 бит) → `CPExportBlob` (`ukm`, `cek{enc,mac}`, curve/digest OID) → `Ke = HMAC-Streebog-256(K,
+  0x01 || 26 bd b8 78 || 0x00 || ukm || 0x01 0x00)` → ECB-дешифрование CEK (CryptoPro-A) → PKCS#8.
+  Сертификаты в таком PFX лежат в `EncryptedData` под `pbeWithSHAAnd40BitRC2-CBC` (RFC 7292 B.2 KDF SHA-1 + RC2-40-CBC).
+- **Ограничения.** Сертификаты/CMS из gost-engine `tcl_tests/tc26_cms` с Edwards-ключами читаются и проверяются;
+  CMS-шифрование оттуда (`kexp15` / `KeyAgreeRecipientInfo`) не поддерживается.
 
 ## Безопасность
 
 Что сделано:
 
 - случайность — только ОС (`getrandom`);
-- при разборе публичного ключа проверяется, что точка лежит на кривой и в подгруппе простого порядка;
-- при проверке CMS проверяются `message-digest`, `content-type`, `signingCertificateV2` (`certHash`),
-  подпись по `signedAttrs` и (при `--ca`) подпись сертификата подписанта доверенным CA;
-- при расшифровке CMS проверяется MAC обёрнутого ключа (RFC 4357), неверный ключ получателя даёт ошибку;
-- ядро ГОСТ 28147-89 проверено эталонными векторами (ГОСТ Р 34.12-2015 Magma, RFC 7836 B.11, RFC 9189 A.2.2);
-- секреты не логируются.
+- проверка точки на кривой и в подгруппе простого порядка при разборе публичного ключа;
+- проверка `message-digest`, `content-type`, `signingCertificateV2`, подписи по `signedAttrs` и цепочки до `--ca` при проверке CMS;
+- MAC обёрнутого ключа (RFC 4357) при расшифровке CMS;
+- парольные ключи и PFX: PBKDF2-HMAC-Streebog-512 (по умолчанию 100 000 итераций), шифрование Kuznyechik CTR-ACPKM-OMAC (шифрование + аутентификация), MAC HMAC-Streebog-512 для PFX; неверный пароль отклоняется;
+- ядро ГОСТ 28147-89 проверено эталонными векторами; секреты не логируются.
 
 Чего недостаточно для продакшена (важно!):
 
 - арифметика на `num-bigint` **не constant-time** — возможны тайминг-атаки при работе с приватным ключом;
-- приватный ключ хранится в PKCS#8 PEM **без пароля**;
-- CMS EnvelopedData не аутентифицирует шифртекст (как и стандартный CMS): изменение байтов контента
-  не обнаруживается, меняется только расшифрованный текст; целостность обеспечивает подпись;
-- независимый аудит не проводился;
-- нет защиты от отзыва сертификата (CRL/OCSP).
+- пароль, переданный через `--password`, может попасть в историю командной строки — используйте `GOSTCP_PASSWORD`;
+- при импорте legacy-PFX КриптоПро MAC конверта не проверяется (как и в gost-engine), KEK/CEK-обёртка не аутентифицируется по `mac` полю CEK;
+- CMS EnvelopedData не аутентифицирует шифртекст (как и стандартный CMS): изменение контента меняет только расшифрованный текст, целостность даёт подпись;
+- независимый аудит не проводился; CRL/OCSP не поддерживаются.
 
 Использовать для экспериментов, интеграций, внутренних инструментов. Для высоких требований —
-после замены арифметики на constant-time бэкенд (например, `crypto-bigint`) и аудита.
+после замены арифметики на constant-time бэкенд и аудита.
 
 ## Структура проекта
 
 ```text
 src/
-  der.rs            минимальный DER-кодировщик/парсер + BER indefinite length
+  der.rs                минимальный DER-кодировщик/парсер + BER indefinite length
   gost/
-    hash.rs         ГОСТ Р 34.11-2012 (Стрибог-256/512)
-    curve.rs        кривые 256a/256ed/512a/512b/512c, арифметика, кодирование точек
-    sign.rs         подпись/проверка, генерация ключей
-    vko.rs          VKO (RFC 7836)
-    gost89.rs       ГОСТ 28147-89: ECB, CFB, MAC, key meshing, диверсификация, key wrap
-  x509.rs           сертификаты, CSR, расширения, разбор и проверка
-  cms.rs            CMS SignedData (CAdES-BES) + EnvelopedData
-  pkcs8.rs          PKCS#8 ключи (формат CryptoPro/gost-engine)
-  pem.rs            PEM
-  main.rs           CLI (clap)
+    hash.rs             ГОСТ Р 34.11-2012 (Стрибог-256/512)
+    hmac.rs             HMAC-Стрибог, PBKDF2 (RFC 9337), KDF_TREE / KDF (RFC 7836)
+    curve.rs            кривые 256a/256ed/512a/512b/512c, арифметика, кодирование точек
+    sign.rs             подпись/проверка, генерация ключей
+    vko.rs              VKO (RFC 7836)
+    gost89.rs           ГОСТ 28147-89: ECB, CFB, MAC, key meshing, диверсификация, key wrap
+    kuznyechik.rs       Кузнечик CTR-ACPKM(-OMAC), RFC 8645/9337
+  x509.rs               сертификаты, CSR, расширения, разбор и проверка
+  cms.rs                CMS SignedData (CAdES-BES) + EnvelopedData
+  pbes2.rs              PBES2 (Kuznyechik+PBKDF2), PKCS#12 KDF (SHA-1), RC2-40-CBC
+  pkcs8.rs              PKCS#8 ключи (обычные и зашифрованные паролем)
+  pkcs12.rs             PFX: создание/разбор (RFC 9548), импорт PFX КриптоПро
+  cryptopro_keybag.rs   декодер проприетарного keybag КриптоПро (OID 1.2.840.113549.1.12.1.80)
+  pem.rs                PEM
+  main.rs               CLI (clap)
 scripts/
-  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (28 проверок)
+  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (36 проверок)
 ```
 
 ## Дорожная карта
 
-**M2 — шифрование и контейнеры (частично сделано)**
-- [x] CMS EnvelopedData (KeyTransRecipientInfo + GOST_KEY_TRANSPORT, VKO, key wrap, ГОСТ 28147-89 CFB)
+**M2 — шифрование и контейнеры (почти закрыто)**
+- [x] CMS EnvelopedData (CryptoPro key transport, VKO, key wrap, ГОСТ 28147-89 CFB)
 - [x] ГОСТ 28147-89 / param Z / CryptoPro-A, key wrap, key meshing
 - [x] 256ed, 512b, 512c (сертификаты, CSR, подписи)
-- [ ] PKCS#12/PFX (чтение контейнеров УКЭП, PBES2/ГОСТ, legacy GOST PBE, MAC)
-- [ ] шифрование приватных ключей паролем (PBES2 + Kuznyechik + Streebog/HMAC, PBKDF2)
-- [ ] CMS-шифрование для Edwards-кривых (сверка VKO с КриптоПро), несколько получателей в CLI
-- [ ] KeyAgreeRecipientInfo / kexp15 (TC26-конверты), 256 paramSetB/C/D, ГОСТ Р 34.10-2001/94
+- [x] PBES2 (Кузнечик CTR-ACPKM-OMAC + PBKDF2-HMAC-Streebog-512), зашифрованные PKCS#8 ключи
+- [x] PKCS#12/PFX: создание/разбор (RFC 9548, проверено примером A.2), импорт PFX КриптоПро (legacy keybag + RC2-40)
+- [ ] проверка импорта PFX на реальном файле `certmgr -export -pfx`, проверка экспорта PFX в КриптоПро CSP
+- [ ] Магма CTR-ACPKM (RFC 9548 A.3, Магма-PFX), ГОСТ Р 34.10-2001/94 ключи, 256 paramSetB/C/D
+- [ ] CMS-шифрование для Edwards-кривых (сверка VKO с КриптоПро), несколько получателей в CLI, kexp15
 
 **M3 — инфраструктура**
 CAdES-T (метки времени), CAdES-X/LT, OCSP/CRL, ГОСТ TLS 1.2/1.3, PKCS#11 (Рутокен, JaCarta), ASiC, XMLDSig.

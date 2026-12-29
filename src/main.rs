@@ -2234,10 +2234,12 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                     }
                     if !embedded.is_empty() {
                         println!(
-                            "Validation: embedded {} certificate(s), {} CRL(s), {} OCSP response(s)",
+                            "Validation: embedded {} certificate(s), {} CRL(s), {} OCSP response(s); refs: {} cert, {} rev",
                             embedded.certificates.len(),
                             embedded.crls.len(),
-                            embedded.ocsps.len()
+                            embedded.ocsps.len(),
+                            embedded.cert_refs_count,
+                            embedded.revocation_refs_count
                         );
                     }
                     if !ca_certs.is_empty() {

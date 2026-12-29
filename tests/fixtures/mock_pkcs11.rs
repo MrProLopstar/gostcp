@@ -24,7 +24,7 @@ const CKA_VALUE: Ul = 0x11;
 const CKA_ID: Ul = 0x102;
 const CKA_SIGN: Ul = 0x108;
 
-const CKO_CERTIFICATE: Ul = 0x0;
+const CKO_CERTIFICATE: Ul = 0x1;
 const CKO_PRIVATE_KEY: Ul = 0x3;
 
 const CKM_GOSTR3410: Ul = 0x1201;

@@ -131,8 +131,8 @@ const CKR_CRYPTOKI_ALREADY_INITIALIZED: CkRv = 0x191;
 const CKF_RW_SESSION: CkFlags = 0x2;
 const CKF_SERIAL_SESSION: CkFlags = 0x4;
 
-// Object classes
-pub const CKO_CERTIFICATE: CkObjectClass = 0x0;
+// Object classes (PKCS#11: CKO_DATA = 0x0, CKO_CERTIFICATE = 0x1)
+pub const CKO_CERTIFICATE: CkObjectClass = 0x1;
 pub const CKO_PRIVATE_KEY: CkObjectClass = 0x3;
 
 // Attributes
@@ -987,9 +987,37 @@ impl<'a> Session<'a> {
         Ok(out)
     }
 
+    /// Some vendor libraries return CKR_ATTRIBUTE_VALUE_INVALID for a
+    /// non-empty search template on a token with no matching objects; fall
+    /// back to enumerating all objects and filtering them by the template.
+    fn find_objects_compat(&self, template: &[Attribute]) -> Result<Vec<CkObjectHandle>, String> {
+        match self.find_objects(template) {
+            Ok(v) => Ok(v),
+            Err(e) if e.contains("CKR_ATTRIBUTE_VALUE_INVALID") => {
+                let all = self.find_objects(&[])?;
+                let mut out = Vec::new();
+                for h in all {
+                    let mut matches = true;
+                    for a in template {
+                        let val = self.get_attribute_opt(h, a.typ)?;
+                        if val.as_deref() != Some(a.value.as_slice()) {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    if matches {
+                        out.push(h);
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn list_certificates(&self) -> Result<Vec<TokenCertificate>, String> {
         let template = [Attribute::ulong(CKA_CLASS, CKO_CERTIFICATE)];
-        let handles = self.find_objects(&template)?;
+        let handles = self.find_objects_compat(&template)?;
         let mut out = Vec::new();
         for h in handles {
             let Some(der) = self.get_attribute_opt(h, CKA_VALUE)? else {
@@ -1029,7 +1057,7 @@ impl<'a> Session<'a> {
         if let Some(label) = label {
             template.push(Attribute::bytes(CKA_LABEL, label.as_bytes()));
         }
-        let handles = self.find_objects(&template)?;
+        let handles = self.find_objects_compat(&template)?;
         handles
             .first()
             .copied()

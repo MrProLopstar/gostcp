@@ -454,7 +454,13 @@ impl Params {
     }
 
     pub fn inv(&self, a: &BigUint) -> Option<BigUint> {
-        mod_inv(a, &self.p)
+        if a.is_zero() {
+            return None;
+        }
+        // Fermat inversion a^(p-2) mod p: fixed public exponent, no
+        // value-dependent Euclid iteration count.
+        let exp = &self.p - BigUint::from(2u32);
+        Some(pow_mod(&(a % &self.p), &exp, &self.p))
     }
 
     fn generator(&self) -> Point {
@@ -654,22 +660,74 @@ fn jac_add(p: &Jac, q: &Jac, prm: &Params) -> Jac {
     }
 }
 
-/// Scalar multiplication `k * P` (double-and-add). Not constant-time.
+/// `a^e mod m` with a fixed public exponent `e` (branch only on public
+/// exponent bits).
+fn pow_mod(a: &BigUint, e: &BigUint, m: &BigUint) -> BigUint {
+    let mut result = BigUint::one();
+    let mut base = a % m;
+    let bits = e.bits();
+    for i in 0..bits {
+        if e.bit(i) {
+            result = (&result * &base) % m;
+        }
+        base = (&base * &base) % m;
+    }
+    result
+}
+
+/// Constant-time-ish conditional select between two field elements (fixed
+/// byte length, mask-generated XOR).
+fn cselect(a: &BigUint, b: &BigUint, bit: bool, len: usize) -> BigUint {
+    let ab = a.to_bytes_le();
+    let bb = b.to_bytes_le();
+    let mask = 0u8.wrapping_sub(bit as u8);
+    let mut out = vec![0u8; len];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        *slot = x ^ ((x ^ y) & mask);
+    }
+    BigUint::from_bytes_le(&out)
+}
+
+fn cselect_jac(a: &Jac, b: &Jac, bit: bool, prm: &Params) -> Jac {
+    let len = prm.size;
+    let inf = (a.inf & !bit) | (b.inf & bit);
+    Jac {
+        x: cselect(&a.x, &b.x, bit, len),
+        y: cselect(&a.y, &b.y, bit, len),
+        z: cselect(&a.z, &b.z, bit, len),
+        inf,
+    }
+}
+
+/// Scalar multiplication `k * P` using a uniform double-and-add-always
+/// (Montgomery-style) ladder: every scalar bit performs one addition and two
+/// doublings, and the result is chosen with a branchless mask select.
+/// Field arithmetic itself uses `num-bigint` (not formally constant-time).
 pub fn point_mul(k: &BigUint, p: &Point, prm: &Params) -> Point {
     if p.infinity || k.is_zero() {
         return Point::infinity();
     }
     let kq = k % &prm.q;
-    let mut acc = Jac::infinity();
-    let mut base = Jac::from_affine(p);
-    let bits = kq.bits();
-    for i in 0..bits {
-        if kq.bit(i) {
-            acc = jac_add(&acc, &base, prm);
-        }
-        base = jac_double(&base, prm);
+    if kq.is_zero() {
+        return Point::infinity();
     }
-    acc.to_affine(prm)
+    let bits = kq.bits();
+    let mut r0 = Jac::infinity();
+    let mut r1 = Jac::from_affine(p);
+    for i in (0..bits).rev() {
+        let bit = kq.bit(i);
+        let sum = jac_add(&r0, &r1, prm);
+        let dbl0 = jac_double(&r0, prm);
+        let dbl1 = jac_double(&r1, prm);
+        // bit 0: (R0, R1) = (2*R0, R0+R1); bit 1: (R0+R1, 2*R1)
+        let new_r0 = cselect_jac(&dbl0, &sum, bit, prm);
+        let new_r1 = cselect_jac(&sum, &dbl1, bit, prm);
+        r0 = new_r0;
+        r1 = new_r1;
+    }
+    r0.to_affine(prm)
 }
 
 /// `k1 * P1 + k2 * P2`.

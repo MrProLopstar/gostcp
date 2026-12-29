@@ -11,9 +11,14 @@ use num_bigint::{BigInt, BigUint};
 use num_traits::{One, Zero};
 
 pub const OID_PARAM_256_A: &str = "1.2.643.7.1.2.1.1.1";
+pub const OID_PARAM_256_B_2012: &str = "1.2.643.7.1.2.1.1.2";
+pub const OID_PARAM_256_C_2012: &str = "1.2.643.7.1.2.1.1.3";
+pub const OID_PARAM_256_D_2012: &str = "1.2.643.7.1.2.1.1.4";
 /// CryptoPro-A parameter set: the legacy Weierstrass form of a 256-bit curve
 /// that CryptoPro CSP uses for 256-bit 2012 keys in X.509/PKCS#8.
 pub const OID_PARAM_256_CRYPTOPRO_A: &str = "1.2.643.2.2.35.1";
+pub const OID_PARAM_256_CRYPTOPRO_B: &str = "1.2.643.2.2.35.2";
+pub const OID_PARAM_256_CRYPTOPRO_C: &str = "1.2.643.2.2.35.3";
 pub const OID_PARAM_256_CRYPTOPRO_XCH_A: &str = "1.2.643.2.2.36.0";
 pub const OID_PARAM_512_A: &str = "1.2.643.7.1.2.1.2.1";
 pub const OID_PARAM_512_B: &str = "1.2.643.7.1.2.1.2.2";
@@ -38,6 +43,12 @@ pub enum Curve {
     /// represented by its birationally equivalent short Weierstrass form
     /// (a != p-3, b != 0xA6). Used by TC26 CMS (R 1323565.1.023) and gost-engine.
     P256Ed,
+    /// id-tc26-gost-3410-2012-256-paramSetB (CryptoPro-A curve, TC26 OID).
+    P256B2012,
+    /// id-tc26-gost-3410-2012-256-paramSetC (CryptoPro-B curve, TC26 OID).
+    P256C2012,
+    /// id-tc26-gost-3410-2012-256-paramSetD (CryptoPro-C curve, TC26 OID).
+    P256D2012,
     /// id-tc26-gost-3410-2012-512-paramSetA.
     P512A,
     /// id-tc26-gost-3410-2012-512-paramSetB.
@@ -47,21 +58,37 @@ pub enum Curve {
     /// Legacy GOST R 34.10-2001 key on the CryptoPro-A curve (same curve as
     /// `P256A`, but legacy OIDs and GOST R 34.11-94 digest).
     P256A2001,
+    /// Legacy GOST R 34.10-2001 key on the CryptoPro-B curve.
+    P256B2001,
+    /// Legacy GOST R 34.10-2001 key on the CryptoPro-C curve.
+    P256C2001,
 }
 
 impl Curve {
-    pub const ALL: [Curve; 6] = [
+    pub const ALL: [Curve; 11] = [
         Curve::P256A,
         Curve::P256Ed,
+        Curve::P256B2012,
+        Curve::P256C2012,
+        Curve::P256D2012,
         Curve::P512A,
         Curve::P512B,
         Curve::P512C,
         Curve::P256A2001,
+        Curve::P256B2001,
+        Curve::P256C2001,
     ];
 
     pub fn size(self) -> usize {
         match self {
-            Curve::P256A | Curve::P256Ed | Curve::P256A2001 => 32,
+            Curve::P256A
+            | Curve::P256Ed
+            | Curve::P256B2012
+            | Curve::P256C2012
+            | Curve::P256D2012
+            | Curve::P256A2001
+            | Curve::P256B2001
+            | Curve::P256C2001 => 32,
             Curve::P512A | Curve::P512B | Curve::P512C => 64,
         }
     }
@@ -70,15 +97,28 @@ impl Curve {
         self.size() == 32
     }
 
-    /// CLI name: `256a`, `256ed`, `512a`, `512b`, `512c`, `256a2001`.
+    pub fn is_2001(self) -> bool {
+        matches!(
+            self,
+            Curve::P256A2001 | Curve::P256B2001 | Curve::P256C2001
+        )
+    }
+
+    /// CLI name: `256a`, `256ed`, `256b`, `256c`, `256d`, `512a`, `512b`,
+    /// `512c`, `256a2001`, `256b2001`, `256c2001`.
     pub fn short_name(self) -> &'static str {
         match self {
             Curve::P256A => "256a",
             Curve::P256Ed => "256ed",
+            Curve::P256B2012 => "256b",
+            Curve::P256C2012 => "256c",
+            Curve::P256D2012 => "256d",
             Curve::P512A => "512a",
             Curve::P512B => "512b",
             Curve::P512C => "512c",
             Curve::P256A2001 => "256a2001",
+            Curve::P256B2001 => "256b2001",
+            Curve::P256C2001 => "256c2001",
         }
     }
 
@@ -86,10 +126,17 @@ impl Curve {
         match s.to_ascii_lowercase().as_str() {
             "256a" | "256" | "cryptopro-a" => Some(Curve::P256A),
             "256ed" | "256a-ed" | "tc26-256a" => Some(Curve::P256Ed),
+            "256b" | "tc26-256b" => Some(Curve::P256B2012),
+            "256c" | "tc26-256c" => Some(Curve::P256C2012),
+            "256d" | "tc26-256d" => Some(Curve::P256D2012),
             "512a" | "512" => Some(Curve::P512A),
             "512b" => Some(Curve::P512B),
             "512c" => Some(Curve::P512C),
-            "256a2001" | "2001" | "256-2001" | "256-2001a" | "gost2001" => Some(Curve::P256A2001),
+            "256a2001" | "2001" | "256-2001" | "256-2001a" | "gost2001" => {
+                Some(Curve::P256A2001)
+            }
+            "256b2001" | "2001b" => Some(Curve::P256B2001),
+            "256c2001" | "2001c" => Some(Curve::P256C2001),
             _ => None,
         }
     }
@@ -99,9 +146,14 @@ impl Curve {
         match self {
             Curve::P256A | Curve::P256A2001 => OID_PARAM_256_CRYPTOPRO_A,
             Curve::P256Ed => OID_PARAM_256_A,
+            Curve::P256B2012 => OID_PARAM_256_B_2012,
+            Curve::P256C2012 => OID_PARAM_256_C_2012,
+            Curve::P256D2012 => OID_PARAM_256_D_2012,
             Curve::P512A => OID_PARAM_512_A,
             Curve::P512B => OID_PARAM_512_B,
             Curve::P512C => OID_PARAM_512_C,
+            Curve::P256B2001 => OID_PARAM_256_CRYPTOPRO_B,
+            Curve::P256C2001 => OID_PARAM_256_CRYPTOPRO_C,
         }
     }
 
@@ -109,36 +161,58 @@ impl Curve {
     pub fn tc26_param_oid(self) -> &'static str {
         match self {
             Curve::P256A | Curve::P256Ed => OID_PARAM_256_A,
-            Curve::P256A2001 => OID_PARAM_256_CRYPTOPRO_A,
-            Curve::P512A => OID_PARAM_512_A,
-            Curve::P512B => OID_PARAM_512_B,
-            Curve::P512C => OID_PARAM_512_C,
+            other => other.param_oid(),
         }
     }
 
     /// Hash algorithm bound to the key/signature for this curve.
     pub fn hash_alg(self) -> super::hash::HashAlg {
         use super::hash::HashAlg;
-        match self {
-            Curve::P256A | Curve::P256Ed => HashAlg::Streebog256,
-            Curve::P512A | Curve::P512B | Curve::P512C => HashAlg::Streebog512,
-            Curve::P256A2001 => HashAlg::Gost94,
+        if self.is_2001() {
+            HashAlg::Gost94
+        } else if self.size() == 64 {
+            HashAlg::Streebog512
+        } else {
+            HashAlg::Streebog256
         }
     }
 
     /// OID of the hash parameter written into GOSTKeyParams (SPKI / PKCS#8):
     /// Streebog OID for 2012 keys, CryptoPro GOST94 param-set OID for 2001 keys.
     pub fn gost_hash_param_oid(self) -> &'static str {
-        match self {
-            Curve::P256A2001 => super::hash::OID_GOST94_CRYPTOPRO_PARAM,
-            other => other.hash_alg().oid(),
+        if self.is_2001() {
+            super::hash::OID_GOST94_CRYPTOPRO_PARAM
+        } else {
+            self.hash_alg().oid()
         }
+    }
+
+    /// Whether GOSTKeyParams includes the optional hash parameter OID.
+    /// For TC26 256-bit paramSetB/C/D the hash OID MUST be omitted
+    /// (draft-deremin-rfc4491-bis), which CryptoPro CSP enforces.
+    pub fn include_hash_param(self) -> bool {
+        !matches!(
+            self,
+            Curve::P256B2012 | Curve::P256C2012 | Curve::P256D2012
+        )
+    }
+
+    /// DER of GOSTKeyParams ::= SEQUENCE { keyParams, hashParams OPTIONAL }.
+    pub fn gost_key_params_der(self) -> Vec<u8> {
+        let mut parts = vec![crate::der::oid(self.param_oid())];
+        if self.include_hash_param() {
+            parts.push(crate::der::oid(self.gost_hash_param_oid()));
+        }
+        crate::der::seq(&parts)
     }
 
     pub fn from_param_oid(oid: &str) -> Option<Self> {
         match oid {
             OID_PARAM_256_CRYPTOPRO_A | OID_PARAM_256_CRYPTOPRO_XCH_A => Some(Curve::P256A),
             OID_PARAM_256_A => Some(Curve::P256Ed),
+            OID_PARAM_256_B_2012 => Some(Curve::P256B2012),
+            OID_PARAM_256_C_2012 | OID_PARAM_256_CRYPTOPRO_B => Some(Curve::P256C2012),
+            OID_PARAM_256_D_2012 | OID_PARAM_256_CRYPTOPRO_C => Some(Curve::P256D2012),
             OID_PARAM_512_A => Some(Curve::P512A),
             OID_PARAM_512_B => Some(Curve::P512B),
             OID_PARAM_512_C => Some(Curve::P512C),
@@ -149,9 +223,9 @@ impl Curve {
     /// OID of the public key algorithm (SubjectPublicKeyInfo.algorithm).
     pub fn key_oid(self) -> &'static str {
         match self {
-            Curve::P256A | Curve::P256Ed => OID_KEY_256,
             Curve::P512A | Curve::P512B | Curve::P512C => OID_KEY_512,
-            Curve::P256A2001 => OID_KEY_2001,
+            c if c.is_2001() => OID_KEY_2001,
+            _ => OID_KEY_256,
         }
     }
 
@@ -159,23 +233,31 @@ impl Curve {
     pub fn from_key_and_params(key_oid: &str, param_oid: Option<&str>) -> Option<Curve> {
         match key_oid {
             OID_KEY_256 => match param_oid {
-                Some(p) => match Curve::from_param_oid(p) {
-                    Some(c) if c.is_256() => Some(c),
-                    _ => None,
-                },
-                None => Some(Curve::P256A),
+                None | Some(OID_PARAM_256_CRYPTOPRO_A) | Some(OID_PARAM_256_CRYPTOPRO_XCH_A) => {
+                    Some(Curve::P256A)
+                }
+                Some(OID_PARAM_256_A) => Some(Curve::P256Ed),
+                Some(OID_PARAM_256_B_2012) => Some(Curve::P256B2012),
+                Some(OID_PARAM_256_C_2012) | Some(OID_PARAM_256_CRYPTOPRO_B) => {
+                    Some(Curve::P256C2012)
+                }
+                Some(OID_PARAM_256_D_2012) | Some(OID_PARAM_256_CRYPTOPRO_C) => {
+                    Some(Curve::P256D2012)
+                }
+                _ => None,
             },
             OID_KEY_512 => match param_oid {
-                Some(p) => match Curve::from_param_oid(p) {
-                    Some(c) if !c.is_256() => Some(c),
-                    _ => None,
-                },
-                None => Some(Curve::P512A),
+                None | Some(OID_PARAM_512_A) => Some(Curve::P512A),
+                Some(OID_PARAM_512_B) => Some(Curve::P512B),
+                Some(OID_PARAM_512_C) => Some(Curve::P512C),
+                _ => None,
             },
             OID_KEY_2001 => match param_oid {
                 None | Some(OID_PARAM_256_CRYPTOPRO_A) | Some(OID_PARAM_256_CRYPTOPRO_XCH_A) => {
                     Some(Curve::P256A2001)
                 }
+                Some(OID_PARAM_256_CRYPTOPRO_B) => Some(Curve::P256B2001),
+                Some(OID_PARAM_256_CRYPTOPRO_C) => Some(Curve::P256C2001),
                 _ => None,
             },
             _ => None,
@@ -186,7 +268,7 @@ impl Curve {
     pub fn sig_oid(self) -> &'static str {
         match self {
             Curve::P512A | Curve::P512B | Curve::P512C => OID_SIG_512,
-            Curve::P256A2001 => OID_SIG_2001,
+            c if c.is_2001() => OID_SIG_2001,
             _ => OID_SIG_256,
         }
     }
@@ -210,6 +292,9 @@ impl Curve {
         match self {
             Curve::P256A | Curve::P256A2001 => Params::p256a(),
             Curve::P256Ed => Params::p256ed(),
+            Curve::P256B2012 => Params::p256a(),
+            Curve::P256C2012 | Curve::P256B2001 => Params::p256_b(),
+            Curve::P256D2012 | Curve::P256C2001 => Params::p256_c(),
             Curve::P512A => Params::p512a(),
             Curve::P512B => Params::p512b(),
             Curve::P512C => Params::p512c(),
@@ -247,6 +332,37 @@ impl Params {
             q: h("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6C611070995AD10045841B09B761B893"),
             gx: BigUint::one(),
             gy: h("8D91E471E0989CDA27DF505A453F2B7635294F2DDF23E3B122ACC99C9E9F1E14"),
+            size: 32,
+        }
+    }
+
+    /// CryptoPro-B curve (RFC 4357 param set B, also used by TC26 256-bit
+    /// paramSetC and 2001 paramSetB).
+    pub fn p256_b() -> Self {
+        Params {
+            curve: Curve::P256C2012,
+            p: h("8000000000000000000000000000000000000000000000000000000000000C99"),
+            a: h("8000000000000000000000000000000000000000000000000000000000000C96"),
+            b: h("3E1AF419A269A5F866A7D3C25C3DF80AE979259373FF2B182F49D4CE7E1BBC8B"),
+            q: h("800000000000000000000000000000015F700CFFF1A624E5E497161BCC8A198F"),
+            gx: BigUint::one(),
+            gy: h("3FA8124359F96680B83D1C3EB2C070E5C545C9858D03ECFB744BF8D717717EFC"),
+            size: 32,
+        }
+    }
+
+    /// CryptoPro-C curve (RFC 4357 param set C, also used by TC26 256-bit
+    /// paramSetD and 2001 paramSetC).
+    pub fn p256_c() -> Self {
+        let p = h("9B9F605F5A858107AB1EC85E6B41C8AACF846E86789051D37998F7B9022D759B");
+        Params {
+            curve: Curve::P256D2012,
+            a: &p - BigUint::from(3u32),
+            b: h("805A"),
+            p,
+            q: h("9B9F605F5A858107AB1EC85E6B41C8AA582CA3511EDDFB74F02F3A6598980BB9"),
+            gx: BigUint::zero(),
+            gy: h("41ECE55743711A8C3CBF3783CD08C0EE4D4DC440D4641A8F366E550DFDB3BB67"),
             size: 32,
         }
     }

@@ -152,9 +152,7 @@ impl Name {
 /// keyEncryptionAlgorithm for CryptoPro key transport).
 pub fn key_algorithm_identifier(pubkey: &PublicKey) -> Vec<u8> {
     let curve = pubkey.curve;
-    let hash_oid = curve.gost_hash_param_oid();
-    let params = seq(&[der::oid(curve.param_oid()), der::oid(hash_oid)]);
-    seq(&[der::oid(curve.key_oid()), params])
+    seq(&[der::oid(curve.key_oid()), curve.gost_key_params_der()])
 }
 
 pub fn encode_spki(pubkey: &PublicKey) -> Vec<u8> {

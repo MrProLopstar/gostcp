@@ -655,10 +655,15 @@ fn curve_name(c: Curve) -> &'static str {
     match c {
         Curve::P256A => "256-bit, CryptoPro-A",
         Curve::P256Ed => "256-bit, TC26 paramSetA",
+        Curve::P256B2012 => "256-bit, TC26 paramSetB",
+        Curve::P256C2012 => "256-bit, TC26 paramSetC",
+        Curve::P256D2012 => "256-bit, TC26 paramSetD",
         Curve::P512A => "512-bit, paramSetA",
         Curve::P512B => "512-bit, paramSetB",
         Curve::P512C => "512-bit, paramSetC",
         Curve::P256A2001 => "256-bit, CryptoPro-A (GOST R 34.10-2001)",
+        Curve::P256B2001 => "256-bit, CryptoPro-B (GOST R 34.10-2001)",
+        Curve::P256C2001 => "256-bit, CryptoPro-C (GOST R 34.10-2001)",
     }
 }
 

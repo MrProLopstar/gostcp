@@ -21,13 +21,7 @@ use crate::{pbes2, pem};
 
 pub fn encode_private_key_pkcs8(key: &PrivateKey) -> Vec<u8> {
     let curve = key.curve;
-    let alg = seq(&[
-        der::oid(curve.key_oid()),
-        seq(&[
-            der::oid(curve.param_oid()),
-            der::oid(curve.gost_hash_param_oid()),
-        ]),
-    ]);
+    let alg = seq(&[der::oid(curve.key_oid()), curve.gost_key_params_der()]);
     seq(&[
         der::integer_u64(0),
         alg,

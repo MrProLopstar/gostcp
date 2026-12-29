@@ -170,6 +170,23 @@ try {
     Run-Gost cert self-signed --key key2001.pem --dn "CN=gostcp 2001, O=gostcp, C=RU" --der -o cert2001.der --force
     Run-Gost cms sign message.txt --key key2001.pem --cert cert2001.der -o sig2001.p7s --force
 
+    # Remaining 256-bit parameter sets: TC26 paramSetB/C/D and legacy 2001 paramSetB/C
+    Run-Gost keygen --curve 256b -o key256b.pem --force
+    Run-Gost cert self-signed --key key256b.pem --dn "CN=gostcp 256b, O=gostcp, C=RU" --der -o cert256b.der --force
+    Run-Gost cms sign message.txt --key key256b.pem --cert cert256b.der -o sig256b.p7s --force
+    Run-Gost keygen --curve 256c -o key256c.pem --force
+    Run-Gost cert self-signed --key key256c.pem --dn "CN=gostcp 256c, O=gostcp, C=RU" --der -o cert256c.der --force
+    Run-Gost cms sign message.txt --key key256c.pem --cert cert256c.der -o sig256c.p7s --force
+    Run-Gost keygen --curve 256d -o key256d.pem --force
+    Run-Gost cert self-signed --key key256d.pem --dn "CN=gostcp 256d, O=gostcp, C=RU" --der -o cert256d.der --force
+    Run-Gost cms sign message.txt --key key256d.pem --cert cert256d.der -o sig256d.p7s --force
+    Run-Gost keygen --curve 256b2001 -o key256b2001.pem --force
+    Run-Gost cert self-signed --key key256b2001.pem --dn "CN=gostcp 256b2001, O=gostcp, C=RU" --der -o cert256b2001.der --force
+    Run-Gost cms sign message.txt --key key256b2001.pem --cert cert256b2001.der -o sig256b2001.p7s --force
+    Run-Gost keygen --curve 256c2001 -o key256c2001.pem --force
+    Run-Gost cert self-signed --key key256c2001.pem --dn "CN=gostcp 256c2001, O=gostcp, C=RU" --der -o cert256c2001.der --force
+    Run-Gost cms sign message.txt --key key256c2001.pem --cert cert256c2001.der -o sig256c2001.p7s --force
+
     Write-Host "`n--- CryptoPro verifies gostcp certificates and CSR ---"
     Verify-Cert "cert 256-bit self-signed (-rc)" "cert256.der"
     Verify-Cert "cert 512-bit self-signed (-rc)" "cert512.der"
@@ -179,6 +196,11 @@ try {
     Verify-Cert "cert 512-bit paramSetB" "cert512b.der"
     Verify-Cert "cert 512-bit paramSetC" "cert512c.der"
     Verify-Cert "cert 256-bit GOST R 34.10-2001 (legacy)" "cert2001.der"
+    Verify-Cert "cert 256-bit TC26 paramSetB" "cert256b.der"
+    Verify-Cert "cert 256-bit TC26 paramSetC" "cert256c.der"
+    Verify-Cert "cert 256-bit TC26 paramSetD" "cert256d.der"
+    Verify-Cert "cert 256-bit GOST R 34.10-2001 paramSetB" "cert256b2001.der"
+    Verify-Cert "cert 256-bit GOST R 34.10-2001 paramSetC" "cert256c2001.der"
     $out = Run-Csp -rc -req req256.der
     Check "PKCS#10 request signature (-rc -req)" ($out -match "Signature was VERIFIED")
 
@@ -194,6 +216,11 @@ try {
     Verify-Cms "CMS attached, 512-bit paramSetB" "sig512b.p7s"
     Verify-Cms "CMS attached, 512-bit paramSetC" "sig512c.p7s"
     Verify-Cms "CMS attached, 256-bit GOST R 34.10-2001 + GOST R 34.11-94" "sig2001.p7s"
+    Verify-Cms "CMS attached, 256-bit TC26 paramSetB" "sig256b.p7s"
+    Verify-Cms "CMS attached, 256-bit TC26 paramSetC" "sig256c.p7s"
+    Verify-Cms "CMS attached, 256-bit TC26 paramSetD" "sig256d.p7s"
+    Verify-Cms "CMS attached, 256-bit 2001 paramSetB" "sig256b2001.p7s"
+    Verify-Cms "CMS attached, 256-bit 2001 paramSetC" "sig256c2001.p7s"
 
     Write-Host "`n--- Streebog hashes match CryptoPro ---"
     $ours256 = (& $exe hash message.txt | Out-String).Trim()
@@ -238,7 +265,12 @@ try {
         foreach ($case in @(
             @{ Name = "256-bit (CryptoPro-A)"; Cert = "cert256.der"; Key = "key256.pem"; Tag = "cp-enc-256a" },
             @{ Name = "512-bit (paramSetA)"; Cert = "cert512.der"; Key = "key512.pem"; Tag = "cp-enc-512a" },
-            @{ Name = "256-bit GOST R 34.10-2001 (legacy)"; Cert = "cert2001.der"; Key = "key2001.pem"; Tag = "cp-enc-2001" }
+            @{ Name = "256-bit GOST R 34.10-2001 (legacy)"; Cert = "cert2001.der"; Key = "key2001.pem"; Tag = "cp-enc-2001" },
+            @{ Name = "256-bit TC26 paramSetB"; Cert = "cert256b.der"; Key = "key256b.pem"; Tag = "cp-enc-256b" },
+            @{ Name = "256-bit TC26 paramSetC"; Cert = "cert256c.der"; Key = "key256c.pem"; Tag = "cp-enc-256c" },
+            @{ Name = "256-bit TC26 paramSetD"; Cert = "cert256d.der"; Key = "key256d.pem"; Tag = "cp-enc-256d" },
+            @{ Name = "256-bit 2001 paramSetB"; Cert = "cert256b2001.der"; Key = "key256b2001.pem"; Tag = "cp-enc-256b2001" },
+            @{ Name = "256-bit 2001 paramSetC"; Cert = "cert256c2001.der"; Key = "key256c2001.pem"; Tag = "cp-enc-256c2001" }
         )) {
             $tag = $case.Tag
             $imported = Import-Certificate -FilePath (Join-Path $work $case.Cert) -CertStoreLocation "Cert:\CurrentUser\My"

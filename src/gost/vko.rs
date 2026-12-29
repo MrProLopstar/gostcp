@@ -55,7 +55,7 @@ pub fn vko_key_for_curve(
     peer: &PublicKey,
     ukm: &[u8],
 ) -> Result<[u8; 32], String> {
-    if priv_key.curve == super::curve::Curve::P256A2001 {
+    if priv_key.curve.is_2001() {
         let raw = vko_raw(priv_key, peer, ukm)?;
         Ok(super::hash::gost94_digest(&raw))
     } else {

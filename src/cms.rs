@@ -523,7 +523,8 @@ pub const OID_GOST28147_CRYPTOPRO_A: &str = "1.2.643.2.2.31.1";
 pub const OID_GOST28147_PARAM_Z: &str = "1.2.643.7.1.2.5.1.1";
 
 use crate::gost::gost89::{
-    key_unwrap, key_wrap, Gost89Cfb, SubstBlock, SBOX_CRYPTOPRO_A, SBOX_TC26_Z,
+    key_unwrap, key_wrap, Gost89Cfb, SubstBlock, SBOX_CRYPTOPRO_A, SBOX_CRYPTOPRO_B,
+    SBOX_CRYPTOPRO_C, SBOX_TC26_Z,
 };
 use crate::gost::vko::vko_key_for_curve;
 
@@ -549,14 +550,16 @@ fn sbox_for_param_oid(oid: &str) -> Option<SubstBlock> {
 /// ```
 fn build_gkt(recipient: &Certificate, key: &[u8; 32], ukm: &[u8; 8]) -> Result<Vec<u8>, String> {
     let eph = PrivateKey::generate(recipient.public_key.curve)?;
-    // Legacy GOST R 34.10-2001 keys use CryptoPro-A S-box for key wrapping and
-    // GOST R 34.11-94 for VKO; 2012 keys use TC26 param Z and Streebog-256.
-    let (sbox, cipher_oid): (&SubstBlock, &str) =
-        if recipient.public_key.curve == Curve::P256A2001 {
-            (&SBOX_CRYPTOPRO_A, OID_GOST28147_CRYPTOPRO_A)
-        } else {
-            (&SBOX_TC26_Z, OID_GOST28147_PARAM_Z)
-        };
+    // Legacy GOST R 34.10-2001 keys use GOST R 34.11-94 for VKO and CryptoPro
+    // key wrap with the S-box matching the curve (A/B/C); the GKT cipher OID
+    // stays CryptoPro-A, as CryptoPro CSP itself does. 2012 keys use TC26
+    // param Z and Streebog-256.
+    let (sbox, cipher_oid): (&SubstBlock, &str) = match recipient.public_key.curve {
+        Curve::P256A2001 => (&SBOX_CRYPTOPRO_A, OID_GOST28147_CRYPTOPRO_A),
+        Curve::P256B2001 => (&SBOX_CRYPTOPRO_B, OID_GOST28147_CRYPTOPRO_A),
+        Curve::P256C2001 => (&SBOX_CRYPTOPRO_C, OID_GOST28147_CRYPTOPRO_A),
+        _ => (&SBOX_TC26_Z, OID_GOST28147_PARAM_Z),
+    };
     let shared = vko_key_for_curve(&eph, &recipient.public_key, ukm)?;
     let wrapped = key_wrap(sbox, &shared, ukm, key);
     let key_info = der::seq(&[
@@ -687,8 +690,19 @@ fn decrypt_gkt(private_key: &PrivateKey, gkt: &[u8]) -> Result<[u8; 32], String>
     wrapped[8..40].copy_from_slice(encrypted_key);
     wrapped[40..44].copy_from_slice(imit);
     let shared = vko_key_for_curve(private_key, &ephem, eph_iv)?;
-    key_unwrap(&sbox, &shared, &wrapped)
-        .ok_or_else(|| "GKT: key unwrap failed (MAC mismatch or wrong key)".to_string())
+    if let Some(key) = key_unwrap(&sbox, &shared, &wrapped) {
+        return Ok(key);
+    }
+    // Some legacy CryptoPro installations wrap 2001 B/C keys with the matching
+    // CryptoPro-B/C S-box while naming CryptoPro-A in the GKT cipher OID.
+    if private_key.curve.is_2001() {
+        for alt in [&SBOX_CRYPTOPRO_B, &SBOX_CRYPTOPRO_C] {
+            if let Some(key) = key_unwrap(alt, &shared, &wrapped) {
+                return Ok(key);
+            }
+        }
+    }
+    Err("GKT: key unwrap failed (MAC mismatch or wrong key)".to_string())
 }
 
 fn decrypt_ktri(private_key: &PrivateKey, ktri_content: &[u8]) -> Result<[u8; 32], String> {

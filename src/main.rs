@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use gostcp::cades;
 use gostcp::cms::{self, SignOptions};
 use gostcp::crl;
 use gostcp::der;
@@ -480,6 +481,27 @@ enum CmsCmd {
         /// Content file for detached DigestedData
         #[arg(long)]
         detached: Option<PathBuf>,
+    },
+    /// Add CAdES-X Long / LT validation values (certificate-values, revocation-values) to a CMS signature
+    AddValidation {
+        /// Existing CMS SignedData file (DER or PEM)
+        signature: PathBuf,
+        /// CA certificate(s) to embed in certificate-values; repeatable
+        #[arg(long = "cert")]
+        cert: Vec<PathBuf>,
+        /// CRL file(s) to embed in revocation-values; repeatable
+        #[arg(long = "crl")]
+        crl: Vec<PathBuf>,
+        /// OCSP response file(s) to embed in revocation-values; repeatable
+        #[arg(long = "ocsp")]
+        ocsp: Vec<PathBuf>,
+        #[arg(short, long, default_value = "signature-lt.p7s")]
+        out: PathBuf,
+        /// Write PEM ("CMS") instead of DER
+        #[arg(long)]
+        pem: bool,
+        #[arg(short, long)]
+        force: bool,
     },
     /// Verify a CMS SignedData signature
     Verify {
@@ -1968,6 +1990,53 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             println!("Content   : {} bytes", content.len());
             Ok(())
         }
+        CmsCmd::AddValidation {
+            signature,
+            cert,
+            crl: crl_files,
+            ocsp: ocsp_files,
+            out,
+            pem,
+            force,
+        } => {
+            let cms_data = pem::der_or_pem(&read(&signature)?)?;
+            let mut certs = Vec::new();
+            for p in &cert {
+                let c = load_cert(p)?;
+                if !certs.iter().any(|e: &Certificate| e.raw == c.raw) {
+                    certs.push(c);
+                }
+            }
+            let mut crl_ders = Vec::new();
+            for p in &crl_files {
+                let der = pem::der_or_pem(&read(p)?)?;
+                crl::Crl::from_der(&der)?;
+                crl_ders.push(der);
+            }
+            let mut ocsp_basic = Vec::new();
+            for p in &ocsp_files {
+                let resp = load_ocsp_response(p)?;
+                let basic = resp
+                    .basic_der
+                    .ok_or_else(|| format!("{}: no BasicOCSPResponse in OCSP response", p.display()))?;
+                ocsp_basic.push(basic);
+            }
+            let der_bytes =
+                cades::add_validation_values(&cms_data, &certs, &crl_ders, &ocsp_basic)?;
+            if pem {
+                write(&out, pem::encode("CMS", &der_bytes).as_bytes(), force)?;
+            } else {
+                write(&out, &der_bytes, force)?;
+            }
+            println!("CAdES validation values added: {}", out.display());
+            println!(
+                "Embedded  : {} certificate(s), {} CRL(s), {} OCSP response(s)",
+                certs.len(),
+                crl_ders.len(),
+                ocsp_basic.len()
+            );
+            Ok(())
+        }
         CmsCmd::Verify {
             signature,
             detached,
@@ -1980,19 +2049,22 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             content_out,
             quiet,
         } => {
-            let crl_list: Vec<crl::Crl> = crl_files
+            let cms_data = pem::der_or_pem(&read(&signature)?)?;
+            let embedded = cades::extract_validation_values(&cms_data)?;
+            let mut crl_list: Vec<crl::Crl> = crl_files
                 .iter()
                 .map(|p| crl::load_crl(&read(p)?))
                 .collect::<Result<Vec<_>, _>>()?;
-            let ocsp_list: Vec<ocsp::OcspResponse> = ocsp_files
+            let mut ocsp_list: Vec<ocsp::OcspResponse> = ocsp_files
                 .iter()
                 .map(|p| load_ocsp_response(p))
                 .collect::<Result<Vec<_>, _>>()?;
+            crl_list.extend(embedded.crls.iter().cloned());
+            ocsp_list.extend(embedded.ocsps.iter().cloned());
             let responder_certs: Vec<Certificate> = responder
                 .iter()
                 .map(|p| load_cert(p))
                 .collect::<Result<Vec<_>, _>>()?;
-            let cms_data = pem::der_or_pem(&read(&signature)?)?;
             let detached_data = match &detached {
                 Some(p) => Some(read(p)?),
                 None => None,
@@ -2007,6 +2079,11 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             let mut extra_certs = Vec::new();
             for p in &cert {
                 extra_certs.push(load_cert(p)?);
+            }
+            for c in &embedded.certificates {
+                if !extra_certs.iter().any(|e| e.raw == c.raw) {
+                    extra_certs.push(c.clone());
+                }
             }
             let ca_certs: Vec<Certificate> = ca
                 .iter()
@@ -2154,6 +2231,14 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                             ts.gen_time_str, ts.tsa_subject, ts.policy, ts.serial
                         );
                         println!("Profile   : CAdES-T (signature timestamp present)");
+                    }
+                    if !embedded.is_empty() {
+                        println!(
+                            "Validation: embedded {} certificate(s), {} CRL(s), {} OCSP response(s)",
+                            embedded.certificates.len(),
+                            embedded.crls.len(),
+                            embedded.ocsps.len()
+                        );
                     }
                     if !ca_certs.is_empty() {
                         println!("Chain     : OK (trusted CA)");

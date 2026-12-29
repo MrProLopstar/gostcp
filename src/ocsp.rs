@@ -234,6 +234,9 @@ pub struct OcspResponse {
     pub status: u64,
     pub response_type: Option<String>,
     pub basic: Option<BasicOcspResponse>,
+    /// Raw DER of the BasicOCSPResponse (embedded in responseBytes), used by
+    /// CAdES revocation-values.
+    pub basic_der: Option<Vec<u8>>,
 }
 
 impl OcspResponse {
@@ -259,6 +262,7 @@ impl OcspResponse {
         let status = parse_small_int(expect(fields[0], 0x0a, "responseStatus")?)?;
         let mut response_type = None;
         let mut basic = None;
+        let mut basic_der = None;
         if let Some(rb) = fields.get(1) {
             if rb.tag != 0xa0 {
                 return Err("OCSP response: bad responseBytes wrapper".into());
@@ -278,6 +282,7 @@ impl OcspResponse {
             response_type = Some(oid.clone());
             if oid == OID_OCSP_BASIC_RESPONSE {
                 basic = Some(parse_basic_response(&body)?);
+                basic_der = Some(body);
             }
         }
         Ok(OcspResponse {
@@ -285,6 +290,20 @@ impl OcspResponse {
             status,
             response_type,
             basic,
+            basic_der,
+        })
+    }
+
+    /// Wrap a raw BasicOCSPResponse (as stored in CAdES revocation-values)
+    /// into a successful OCSP response view.
+    pub fn from_basic_der(bytes: &[u8]) -> Result<Self, String> {
+        let basic = parse_basic_response(bytes)?;
+        Ok(OcspResponse {
+            raw: bytes.to_vec(),
+            status: 0,
+            response_type: Some(OID_OCSP_BASIC_RESPONSE.to_string()),
+            basic: Some(basic),
+            basic_der: Some(bytes.to_vec()),
         })
     }
 

@@ -4,6 +4,7 @@
 //! (Streebog) hashing, X.509 certificates, CMS (CAdES-BES) and PKCS#8 keys,
 //! wire-compatible with CryptoPro CSP.
 
+pub mod cades;
 pub mod cms;
 pub mod crl;
 pub mod cryptopro_keybag;

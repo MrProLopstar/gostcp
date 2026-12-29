@@ -284,6 +284,79 @@ pub fn add_signature_timestamp(
     ]))
 }
 
+/// Append the given DER-encoded Attribute values to the unsignedAttrs of
+/// every SignerInfo in a CMS SignedData message.
+pub fn append_unsigned_attrs(
+    cms_der: &[u8],
+    new_attrs: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    if new_attrs.is_empty() {
+        return Ok(cms_der.to_vec());
+    }
+    let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
+    expect(outer, 0x30, "ContentInfo")?;
+    let ci = der::children(outer.content)?;
+    if ci.len() < 2 {
+        return Err("CMS: bad ContentInfo".into());
+    }
+    let content_type_oid = ci[0].full.to_vec();
+    if der::tlv_oid(ci[0])? != OID_SIGNED_DATA {
+        return Err("CMS: not SignedData".into());
+    }
+    let inner = expect(ci[1], 0xa0, "[0] EXPLICIT SignedData")?;
+    let sd_tlv = parse_one(inner.content)?;
+    expect(sd_tlv, 0x30, "SignedData")?;
+    let sd_children = der::children(sd_tlv.content)?;
+    if sd_children.is_empty() {
+        return Err("CMS: empty SignedData".into());
+    }
+    let last_idx = sd_children.len() - 1;
+    let si_set = expect(sd_children[last_idx], 0x31, "signerInfos")?;
+    let mut new_sis = Vec::new();
+    for si in der::children(si_set.content)? {
+        expect(si, 0x30, "SignerInfo")?;
+        let fields = der::children(si.content)?;
+        if fields.len() < 5 {
+            return Err("CMS: SignerInfo too short".into());
+        }
+        let mut sig_idx = None;
+        for (i, t) in fields.iter().enumerate() {
+            if t.tag == 0x04 && i > 0 && fields[i - 1].tag == 0x30 {
+                sig_idx = Some(i);
+            }
+        }
+        let sig_idx = sig_idx.ok_or("CMS: cannot locate SignerInfo signature")?;
+        let mut attrs: Vec<Vec<u8>> = Vec::new();
+        if let Some(next) = fields.get(sig_idx + 1) {
+            if next.tag == 0xa1 {
+                for a in der::children(next.content)? {
+                    attrs.push(a.full.to_vec());
+                }
+            }
+        }
+        for a in new_attrs {
+            attrs.push(a.clone());
+        }
+        attrs.sort();
+        let mut new_fields: Vec<Vec<u8>> = fields[..=sig_idx]
+            .iter()
+            .map(|t| t.full.to_vec())
+            .collect();
+        new_fields.push(tlv(0xa1, &der::concat(&attrs)));
+        new_sis.push(der::seq(&new_fields));
+    }
+    let mut new_sd_parts: Vec<Vec<u8>> = sd_children[..last_idx]
+        .iter()
+        .map(|t| t.full.to_vec())
+        .collect();
+    new_sd_parts.push(der::set(&new_sis));
+    let new_sd = der::seq(&new_sd_parts);
+    Ok(der::seq(&[
+        content_type_oid,
+        der::ctx(0, true, &new_sd),
+    ]))
+}
+
 // ---------------------------------------------------------------------------
 // Verification
 // ---------------------------------------------------------------------------

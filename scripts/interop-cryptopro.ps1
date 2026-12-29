@@ -418,6 +418,16 @@ try {
     Run-Gost ocsp issue --issuer-cert inter.pem --issuer-key inter.key --serial $leaf2serial --status revoked --revocation-reason 1 -o ocsp-leaf-revoked.der --force
     Check "cms verify rejects revoked signer (OCSP)" ((Get-GostExitCode cms verify sig-leaf2.p7s --ca root.pem --cert inter.pem --ocsp ocsp-leaf-revoked.der --quiet) -ne 0)
 
+    Write-Host "`n--- CAdES-X Long / LT validation values ---"
+    Run-Gost cms add-validation sig-leaf2.p7s --cert inter.pem --cert root.pem --ocsp ocsp-leaf-good.der -o sig-leaf2-lt.p7s --force
+    $ltOut = & $exe cms verify sig-leaf2-lt.p7s --ca root.pem
+    Check "cms add-validation -> cms verify uses embedded cert chain and OCSP" (($LASTEXITCODE -eq 0) -and ($ltOut -match "embedded"))
+    Verify-Cms "CMS with CAdES-X Long/LT validation values" "sig-leaf2-lt.p7s"
+    Run-Gost cms add-validation sig-leaf2.p7s --cert inter.pem --cert root.pem --ocsp ocsp-leaf-revoked.der -o sig-leaf2-lt-revoked.p7s --force
+    Check "cms verify rejects signer revoked by embedded OCSP" ((Get-GostExitCode cms verify sig-leaf2-lt-revoked.p7s --ca root.pem) -ne 0)
+    Run-Gost cms add-validation sig-leaf2.p7s --cert inter.pem --crl inter-empty.crl --ocsp ocsp-leaf-good.der -o sig-leaf2-lt-crl.p7s --force
+    Check "embedded CRL and OCSP validation passes" ((Get-GostExitCode cms verify sig-leaf2-lt-crl.p7s --ca root.pem) -eq 0)
+
     Write-Host "`n--- RFC 3161 TSP and CAdES-T ---"
     Run-Gost tsp request --file message.txt --cert-req -o tsp-req.tsq --force
     $tsqInfo = & $exe tsp info tsp-req.tsq

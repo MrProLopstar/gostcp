@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use gostcp::cades;
 use gostcp::cms::{self, SignOptions};
+use gostcp::cpcontainer::KeyKind;
 use gostcp::cpstore;
 use gostcp::crl;
 use gostcp::der;
@@ -2899,9 +2900,10 @@ fn run_cpstore(cmd: CpstoreCmd) -> Result<(), String> {
                     println!("  Субъект  : {}", cert.subject.to_string_ldap());
                     println!("  Издатель : {}", cert.issuer.to_string_ldap());
                     println!(
-                        "  Серийный : {}   Кривая: {}",
+                        "  Серийный : {}   Кривая: {}   Тип ключа: {}",
                         cert.serial_hex(),
-                        cert.public_key.curve.short_name()
+                        cert.public_key.curve.short_name(),
+                        e.info.key_kind.label()
                     );
                 } else {
                     println!("  Сертификат: нет в header.key");
@@ -2974,6 +2976,15 @@ fn run_cpstore(cmd: CpstoreCmd) -> Result<(), String> {
             write(&out, &bytes, force)?;
             println!("Подписан  : {}", file.display());
             println!("Контейнер : {}", info.name);
+            println!(
+                "Тип ключа : {}{}",
+                info.key_kind.label(),
+                if info.key_kind == KeyKind::Exchange {
+                    " (CryptoPro CSP не подписывает таким ключом)"
+                } else {
+                    ""
+                }
+            );
             println!("Субъект   : {}", cert.subject.to_string_ldap());
             println!(
                 "Формат    : CAdES-BES ({}), {}",

@@ -2469,12 +2469,18 @@ mod win {
             } else {
                 lines.push("Сертификат: отсутствует в header.key".into());
             }
-            let key_line = if let Some(err) = &e.key_error {
-                format!("Ключ: недоступен — {}", err)
-            } else if e.raw.masks.is_empty() || e.raw.primary.is_empty() {
-                "Ключ: не прочитан".to_string()
+            let kind = e.info.key_kind.label();
+            let exchange_note = if e.info.key_kind == crate::cpcontainer::KeyKind::Exchange {
+                " (CryptoPro CSP не подписывает таким ключом)"
             } else {
-                "Ключ: готов к подписи".to_string()
+                ""
+            };
+            let key_line = if let Some(err) = &e.key_error {
+                format!("Ключ: {} — недоступен ({}){}", kind, err, exchange_note)
+            } else if e.raw.masks.is_empty() || e.raw.primary.is_empty() {
+                format!("Ключ: {} — файлы ключа не прочитаны{}", kind, exchange_note)
+            } else {
+                format!("Ключ: {} — файлы ключа прочитаны{}", kind, exchange_note)
             };
             lines.push(key_line);
             let text = lines.join("\r\n");

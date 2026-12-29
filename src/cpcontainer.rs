@@ -39,12 +39,40 @@ pub struct RawContainer {
     pub name: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Signature,
+    Exchange,
+    Unknown,
+}
+
+impl KeyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyKind::Signature => "ключ подписи",
+            KeyKind::Exchange => "ключ обмена",
+            KeyKind::Unknown => "тип не указан",
+        }
+    }
+}
+
+fn key_kind_from_oid(oid: &str) -> Option<KeyKind> {
+    match oid {
+        "1.2.643.7.1.1.1.1" | "1.2.643.7.1.1.1.2" | "1.2.643.2.2.19" | "1.2.643.2.2.20" => {
+            Some(KeyKind::Signature)
+        }
+        "1.2.643.7.1.1.6.1" | "1.2.643.7.1.1.6.2" => Some(KeyKind::Exchange),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ContainerInfo {
     pub name: String,
     pub cert_der: Option<Vec<u8>>,
     pub certificate: Option<Certificate>,
     pub curve: Option<Curve>,
+    pub key_kind: KeyKind,
     pub primary_fp: Option<[u8; 8]>,
 }
 
@@ -93,6 +121,7 @@ impl RawContainer {
             cert_der: hdr.cert_der,
             certificate: hdr.certificate,
             curve,
+            key_kind: hdr.key_kind,
             primary_fp: hdr.primary_fp,
         })
     }
@@ -137,6 +166,7 @@ struct HeaderInfo {
     certificate: Option<Certificate>,
     primary_fp: Option<[u8; 8]>,
     param_curve: Option<Curve>,
+    key_kind: KeyKind,
 }
 
 fn collect_oids(data: &[u8], out: &mut Vec<String>, depth: usize) {
@@ -200,6 +230,7 @@ fn parse_header(header: &[u8]) -> Result<HeaderInfo, String> {
     let mut cert_der = None;
     let mut primary_fp = None;
     let mut curve = None;
+    let mut key_kind = KeyKind::Unknown;
     for f in &inner_fields {
         match f.tag {
             0x85 if f.content.len() > 64 => {
@@ -214,10 +245,16 @@ fn parse_header(header: &[u8]) -> Result<HeaderInfo, String> {
                 // Parameter block: look for known curve OIDs.
                 let mut oids = Vec::new();
                 collect_oids(f.content, &mut oids, 0);
-                for oid in oids {
-                    if let Some(c) = Curve::from_param_oid(&oid) {
-                        curve = Some(c);
-                        break;
+                for oid in &oids {
+                    if curve.is_none() {
+                        if let Some(c) = Curve::from_param_oid(oid) {
+                            curve = Some(c);
+                        }
+                    }
+                    if key_kind == KeyKind::Unknown {
+                        if let Some(k) = key_kind_from_oid(oid) {
+                            key_kind = k;
+                        }
                     }
                 }
             }
@@ -240,6 +277,7 @@ fn parse_header(header: &[u8]) -> Result<HeaderInfo, String> {
         certificate,
         primary_fp,
         param_curve: curve,
+        key_kind,
     })
 }
 
@@ -499,6 +537,38 @@ mod tests {
             raw.decrypt_private_key("secret").unwrap().public_key(),
             key.public_key()
         );
+    }
+
+    #[test]
+    fn detects_key_purpose_from_header_params() {
+        let key = PrivateKey::generate(Curve::P256A).unwrap();
+        let cert_der = x509::create_self_signed(&key, "CN=Key Kind Test", 10, false).unwrap();
+        let pub_bytes = key.public_key().to_bytes_le();
+        for (oid, expected) in [
+            ("1.2.643.7.1.1.6.1", KeyKind::Exchange),
+            ("1.2.643.7.1.1.1.1", KeyKind::Signature),
+        ] {
+            let params = der::seq(&[
+                der::oid(oid),
+                der::seq(&[
+                    der::oid("1.2.643.7.1.2.1.1.1"),
+                    der::oid("1.2.643.7.1.1.2.2"),
+                ]),
+            ]);
+            let inner = der::seq(&[
+                params,
+                der::tlv(0x85, &cert_der),
+                der::tlv(0x8a, &pub_bytes[..8]),
+            ]);
+            let header = der::seq(&[inner, der::octet_string(&[0u8; 4])]);
+            let raw = RawContainer {
+                header,
+                ..Default::default()
+            };
+            let info = raw.info().unwrap();
+            assert_eq!(info.key_kind, expected);
+            assert_eq!(info.curve, Some(Curve::P256A));
+        }
     }
 
     #[test]

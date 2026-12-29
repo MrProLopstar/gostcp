@@ -1,10 +1,12 @@
-//! CAdES extended validation data (CAdES-X Long / LT): certificate-values
-//! and revocation-values unsigned attributes (RFC 5126 sections 6.3.3, 6.3.4).
+//! CAdES extended validation data: CAdES-X Long / LT validation values and
+//! references (RFC 5126 sections 6.2, 6.3.3, 6.3.4), CAdES-X Type 1/2
+//! reference timestamps (6.3.5, 6.3.6) and CAdES-A archive timestamps (6.4.1).
 
 use crate::cms;
 use crate::crl::Crl;
 use crate::der::{self, expect, parse_one, seq, tlv, Tlv};
 use crate::gost::hash::HashAlg;
+use crate::gost::PrivateKey;
 use crate::ocsp::{OcspResponse, ResponderId};
 use crate::x509::Certificate;
 
@@ -12,6 +14,10 @@ pub const OID_ATTR_CERT_REFS: &str = "1.2.840.113549.1.9.16.2.21";
 pub const OID_ATTR_REVOCATION_REFS: &str = "1.2.840.113549.1.9.16.2.22";
 pub const OID_ATTR_CERT_VALUES: &str = "1.2.840.113549.1.9.16.2.23";
 pub const OID_ATTR_REVOCATION_VALUES: &str = "1.2.840.113549.1.9.16.2.24";
+pub const OID_ATTR_ESC_TIMESTAMP: &str = "1.2.840.113549.1.9.16.2.25";
+pub const OID_ATTR_CERT_CRL_TIMESTAMP: &str = "1.2.840.113549.1.9.16.2.26";
+pub const OID_ATTR_ARCHIVE_TIMESTAMP_V1: &str = "1.2.840.113549.1.9.16.2.27";
+pub const OID_ATTR_ARCHIVE_TIMESTAMP_V2: &str = "1.2.840.113549.1.9.16.2.48";
 
 #[derive(Clone, Debug, Default)]
 pub struct ValidationValues {
@@ -22,6 +28,9 @@ pub struct ValidationValues {
     pub has_revocation_refs: bool,
     pub cert_refs_count: usize,
     pub revocation_refs_count: usize,
+    pub has_esc_timestamp: bool,
+    pub has_cert_crl_timestamp: bool,
+    pub archive_timestamp_count: usize,
 }
 
 impl ValidationValues {
@@ -31,7 +40,18 @@ impl ValidationValues {
             && self.ocsps.is_empty()
             && !self.has_cert_refs
             && !self.has_revocation_refs
+            && !self.has_esc_timestamp
+            && !self.has_cert_crl_timestamp
+            && self.archive_timestamp_count == 0
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XTimestampKind {
+    /// CAdES-X Type 1 (`id-aa-ets-escTimeStamp`).
+    Type1,
+    /// CAdES-X Type 2 (`id-aa-ets-certCRLTimestamp`).
+    Type2,
 }
 
 fn other_hash(alg: HashAlg, data: &[u8]) -> Vec<u8> {
@@ -271,6 +291,443 @@ pub fn add_validation_values(
     cms::append_unsigned_attrs(cms_der, &attrs)
 }
 
+fn parse_signed_data<'a>(cms_der: &'a [u8]) -> Result<(Vec<Tlv<'a>>, usize), String> {
+    let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
+    expect(outer, 0x30, "ContentInfo")?;
+    let ci = der::children(outer.content)?;
+    if ci.len() < 2 {
+        return Err("CMS: bad ContentInfo".into());
+    }
+    if der::tlv_oid(ci[0])? != cms::OID_SIGNED_DATA {
+        return Err("CMS: not SignedData".into());
+    }
+    let inner = expect(ci[1], 0xa0, "[0] EXPLICIT SignedData")?;
+    let sd_tlv = parse_one(inner.content)?;
+    expect(sd_tlv, 0x30, "SignedData")?;
+    let sd_children = der::children(sd_tlv.content)?;
+    if sd_children.is_empty() {
+        return Err("CMS: empty SignedData".into());
+    }
+    let last_idx = sd_children.len() - 1;
+    Ok((sd_children, last_idx))
+}
+
+struct SignedDataParts<'a> {
+    encap: Tlv<'a>,
+    has_econtent: bool,
+    certificates: Option<Tlv<'a>>,
+    crls: Option<Tlv<'a>>,
+    signer_infos: Vec<Tlv<'a>>,
+}
+
+fn parse_sd_parts<'a>(cms_der: &'a [u8]) -> Result<SignedDataParts<'a>, String> {
+    let (sd, last_idx) = parse_signed_data(cms_der)?;
+    if last_idx < 3 {
+        return Err("CMS: SignedData too short".into());
+    }
+    let encap = sd[2];
+    expect(encap, 0x30, "encapContentInfo")?;
+    let encap_children = der::children(encap.content)?;
+    if encap_children.is_empty() {
+        return Err("CMS: empty encapContentInfo".into());
+    }
+    let has_econtent = encap_children.len() >= 2;
+    let mut certificates = None;
+    let mut crls = None;
+    for t in &sd[3..last_idx] {
+        match t.tag {
+            0xa0 => certificates = Some(*t),
+            0xa1 => crls = Some(*t),
+            _ => {}
+        }
+    }
+    let si_set = expect(sd[last_idx], 0x31, "signerInfos")?;
+    let signer_infos = der::children(si_set.content)?;
+    Ok(SignedDataParts {
+        encap,
+        has_econtent,
+        certificates,
+        crls,
+        signer_infos,
+    })
+}
+
+fn signer_hash_alg(fields: &[Tlv<'_>]) -> Result<HashAlg, String> {
+    let digest_alg = fields.get(2).ok_or("CMS: SignerInfo too short")?;
+    let parts = der::children(expect(*digest_alg, 0x30, "digestAlgorithm")?.content)?;
+    let oid = der::tlv_oid(*parts.first().ok_or("CMS: empty digestAlgorithm")?)?;
+    HashAlg::from_oid(&oid).ok_or_else(|| format!("CMS: unsupported digest algorithm {}", oid))
+}
+
+fn split_signer<'a>(fields: &[Tlv<'a>]) -> Result<(usize, Vec<Tlv<'a>>), String> {
+    let mut sig_idx = None;
+    for (i, t) in fields.iter().enumerate() {
+        if t.tag == 0x04 && i > 0 && fields[i - 1].tag == 0x30 {
+            sig_idx = Some(i);
+        }
+    }
+    let sig_idx = sig_idx.ok_or("CMS: cannot locate SignerInfo signature")?;
+    let mut attrs = Vec::new();
+    if let Some(next) = fields.get(sig_idx + 1) {
+        if next.tag == 0xa1 {
+            for a in der::children(next.content)? {
+                attrs.push(a);
+            }
+        }
+    }
+    Ok((sig_idx, attrs))
+}
+
+fn append_attrs_per_signer(
+    cms_der: &[u8],
+    per_signer: &[Vec<Vec<u8>>],
+) -> Result<Vec<u8>, String> {
+    let (sd_children, last_idx) = parse_signed_data(cms_der)?;
+    let content_type_oid = {
+        let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
+        let ci = der::children(outer.content)?;
+        ci[0].full.to_vec()
+    };
+    let si_set = expect(sd_children[last_idx], 0x31, "signerInfos")?;
+    let sis = der::children(si_set.content)?;
+    if sis.len() != per_signer.len() {
+        return Err(format!(
+            "CMS: expected {} SignerInfo entries, found {}",
+            per_signer.len(),
+            sis.len()
+        ));
+    }
+    let mut new_sis = Vec::new();
+    for (si, extra) in sis.iter().zip(per_signer) {
+        expect(*si, 0x30, "SignerInfo")?;
+        let fields = der::children(si.content)?;
+        let (sig_idx, existing) = split_signer(&fields)?;
+        let mut attrs: Vec<Vec<u8>> = existing.iter().map(|a| a.full.to_vec()).collect();
+        for a in extra {
+            attrs.push(a.clone());
+        }
+        attrs.sort();
+        let mut new_fields: Vec<Vec<u8>> = fields[..=sig_idx]
+            .iter()
+            .map(|t| t.full.to_vec())
+            .collect();
+        new_fields.push(tlv(0xa1, &der::concat(&attrs)));
+        new_sis.push(der::seq(&new_fields));
+    }
+    let mut new_sd_parts: Vec<Vec<u8>> = sd_children[..last_idx]
+        .iter()
+        .map(|t| t.full.to_vec())
+        .collect();
+    new_sd_parts.push(der::set(&new_sis));
+    let new_sd = der::seq(&new_sd_parts);
+    Ok(der::seq(&[
+        content_type_oid,
+        der::ctx(0, true, &new_sd),
+    ]))
+}
+
+fn x_timestamp_input(
+    fields: &[Tlv<'_>],
+    sig_idx: usize,
+    unsigned_attrs: &[Tlv<'_>],
+    kind: XTimestampKind,
+) -> Result<Vec<u8>, String> {
+    let mut input = Vec::new();
+    if kind == XTimestampKind::Type1 {
+        input.extend_from_slice(fields[sig_idx].content);
+    }
+    let mut cert_refs: Option<Vec<u8>> = None;
+    let mut rev_refs: Option<Vec<u8>> = None;
+    for attr in unsigned_attrs {
+        let (oid, _) = parse_attr(*attr)?;
+        match oid.as_str() {
+            cms::OID_ATTR_SIGNATURE_TIMESTAMP if kind == XTimestampKind::Type1 => {
+                input.extend_from_slice(attr.content);
+            }
+            OID_ATTR_CERT_REFS => cert_refs = Some(attr.content.to_vec()),
+            OID_ATTR_REVOCATION_REFS => rev_refs = Some(attr.content.to_vec()),
+            _ => {}
+        }
+    }
+    let cert_refs = cert_refs
+        .ok_or("CAdES: complete-certificate-references attribute is required")?;
+    let rev_refs =
+        rev_refs.ok_or("CAdES: complete-revocation-references attribute is required")?;
+    input.extend_from_slice(&cert_refs);
+    input.extend_from_slice(&rev_refs);
+    Ok(input)
+}
+
+fn issue_tsp_token(
+    tsa_key: &PrivateKey,
+    tsa_cert: &Certificate,
+    alg: HashAlg,
+    data: &[u8],
+    gen_time: i64,
+) -> Result<Vec<u8>, String> {
+    let digest = alg.digest(data);
+    let nonce = crate::tsp::random_nonce()?;
+    let req_der = crate::tsp::build_request(alg, &digest, None, Some(&nonce), false)?;
+    let req = crate::tsp::TspRequest::from_der(&req_der)?;
+    let mut serial = [0u8; 8];
+    getrandom::fill(&mut serial).map_err(|e| e.to_string())?;
+    serial[0] &= 0x7f;
+    if serial.iter().all(|&b| b == 0) {
+        serial[7] = 1;
+    }
+    let resp_der = crate::tsp::create_response(
+        tsa_key, tsa_cert, &req, None, &serial, gen_time, true,
+    )?;
+    let resp = crate::tsp::TspResponse::from_der(&resp_der)?;
+    resp.token.ok_or_else(|| "TSP: response has no token".to_string())
+}
+
+fn token_tst_info(token: Tlv<'_>) -> Result<crate::tsp::TstInfo, String> {
+    let content = cms::extract_content(token.full, None)?;
+    crate::tsp::TstInfo::from_der(&content)
+}
+
+fn archive_attr_gen_time(attr: Tlv<'_>) -> Option<i64> {
+    let parts = der::children(attr.content).ok()?;
+    if parts.len() < 2 {
+        return None;
+    }
+    let oid = der::tlv_oid(parts[0]).ok()?;
+    if oid != OID_ATTR_ARCHIVE_TIMESTAMP_V2 && oid != OID_ATTR_ARCHIVE_TIMESTAMP_V1 {
+        return None;
+    }
+    let values = der::children(parts[1].content).ok()?;
+    token_tst_info(*values.first()?).ok().map(|info| info.gen_time)
+}
+
+/// Keep non-archive attributes and archive-time-stamp attributes whose genTime
+/// is strictly earlier than `before` (later/equal ones are excluded per RFC 5126
+/// section 6.4.1).
+fn filter_archive_attrs(unsigned_attrs: &[Tlv<'_>], before: i64) -> Vec<Vec<u8>> {
+    let mut kept = Vec::new();
+    for attr in unsigned_attrs {
+        let (oid, _) = match parse_attr(*attr) {
+            Ok(v) => v,
+            Err(_) => {
+                kept.push(attr.full.to_vec());
+                continue;
+            }
+        };
+        if oid == OID_ATTR_ARCHIVE_TIMESTAMP_V2 || oid == OID_ATTR_ARCHIVE_TIMESTAMP_V1 {
+            if let Some(t) = archive_attr_gen_time(*attr) {
+                if t < before {
+                    kept.push(attr.full.to_vec());
+                }
+            }
+        } else {
+            kept.push(attr.full.to_vec());
+        }
+    }
+    kept
+}
+
+#[allow(clippy::too_many_arguments)]
+fn archive_input(
+    parts: &SignedDataParts<'_>,
+    detached: Option<&[u8]>,
+    signer_fields: &[Tlv<'_>],
+    sig_idx: usize,
+    unsigned_attrs: Option<&[Vec<u8>]>,
+    include_unsigned_set_tag: bool,
+) -> Result<Vec<u8>, String> {
+    let mut input = Vec::new();
+    input.extend_from_slice(parts.encap.full);
+    if !parts.has_econtent {
+        let ext = detached
+            .ok_or("CAdES: detached content is required for an archive timestamp")?;
+        input.extend_from_slice(ext);
+    }
+    if let Some(c) = &parts.certificates {
+        input.extend_from_slice(c.full);
+    }
+    if let Some(c) = &parts.crls {
+        input.extend_from_slice(c.full);
+    }
+    for t in &signer_fields[..=sig_idx] {
+        input.extend_from_slice(t.full);
+    }
+    match unsigned_attrs {
+        Some(attrs) if !attrs.is_empty() => {
+            let mut sorted = attrs.to_vec();
+            sorted.sort();
+            if include_unsigned_set_tag {
+                input.extend_from_slice(&tlv(0xa1, &der::concat(&sorted)));
+            } else {
+                input.extend_from_slice(&der::concat(&sorted));
+            }
+        }
+        Some(_) => {}
+        None => {
+            if let Some(next) = signer_fields.get(sig_idx + 1) {
+                if next.tag == 0xa1 {
+                    input.extend_from_slice(next.full);
+                }
+            }
+        }
+    }
+    Ok(input)
+}
+
+/// Add a CAdES-X Type 1 (`id-aa-ets-escTimeStamp`) or Type 2
+/// (`id-aa-ets-certCRLTimestamp`) timestamp to every SignerInfo. Type 1 covers
+/// the signature value, the signature-time-stamp attribute (if present) and
+/// both complete reference attributes; Type 2 covers the two reference
+/// attributes.
+pub fn add_x_timestamp(
+    cms_der: &[u8],
+    tsa_key: &PrivateKey,
+    tsa_cert: &Certificate,
+    kind: XTimestampKind,
+) -> Result<Vec<u8>, String> {
+    if tsa_cert.public_key != tsa_key.public_key() {
+        return Err("CAdES: TSA certificate does not match TSA private key".into());
+    }
+    let (sd, last_idx) = parse_signed_data(cms_der)?;
+    let si_set = expect(sd[last_idx], 0x31, "signerInfos")?;
+    let sis = der::children(si_set.content)?;
+    let target = match kind {
+        XTimestampKind::Type1 => OID_ATTR_ESC_TIMESTAMP,
+        XTimestampKind::Type2 => OID_ATTR_CERT_CRL_TIMESTAMP,
+    };
+    let now = der::now_unix();
+    let mut per_signer = Vec::new();
+    for si in sis {
+        expect(si, 0x30, "SignerInfo")?;
+        let fields = der::children(si.content)?;
+        let (sig_idx, unsigned_attrs) = split_signer(&fields)?;
+        for attr in &unsigned_attrs {
+            let (oid, _) = parse_attr(*attr)?;
+            if oid == target {
+                return Err("CAdES: requested timestamp attribute is already present".into());
+            }
+        }
+        let alg = signer_hash_alg(&fields)?;
+        let input = x_timestamp_input(&fields, sig_idx, &unsigned_attrs, kind)?;
+        let token = issue_tsp_token(tsa_key, tsa_cert, alg, &input, now)?;
+        per_signer.push(vec![attribute(target, &token)]);
+    }
+    append_attrs_per_signer(cms_der, &per_signer)
+}
+
+/// Add a CAdES-A archive timestamp (`id-aa-ets-archiveTimestampV2`, RFC 5126
+/// section 6.4.1) to every SignerInfo. The archive input is the DER
+/// encapContentInfo, the external content when eContent is omitted, the
+/// certificates and crls elements, and all SignerInfo elements with archive
+/// timestamp attributes that are not earlier than the new token excluded.
+pub fn add_archive_timestamp(
+    cms_der: &[u8],
+    tsa_key: &PrivateKey,
+    tsa_cert: &Certificate,
+    detached: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    if tsa_cert.public_key != tsa_key.public_key() {
+        return Err("CAdES: TSA certificate does not match TSA private key".into());
+    }
+    let parts = parse_sd_parts(cms_der)?;
+    if !parts.has_econtent && detached.is_none() {
+        return Err("CAdES: detached content is required for an archive timestamp".into());
+    }
+    let now = der::now_unix();
+    let mut per_signer = Vec::new();
+    for si in &parts.signer_infos {
+        expect(*si, 0x30, "SignerInfo")?;
+        let fields = der::children(si.content)?;
+        let (sig_idx, unsigned_attrs) = split_signer(&fields)?;
+        let alg = signer_hash_alg(&fields)?;
+        let kept = filter_archive_attrs(&unsigned_attrs, now);
+        let input = archive_input(&parts, detached, &fields, sig_idx, Some(&kept), true)?;
+        let token = issue_tsp_token(tsa_key, tsa_cert, alg, &input, now)?;
+        per_signer.push(vec![attribute(OID_ATTR_ARCHIVE_TIMESTAMP_V2, &token)]);
+    }
+    append_attrs_per_signer(cms_der, &per_signer)
+}
+
+/// Verify all CAdES-X Type 1/2 and archive timestamp tokens present in the
+/// message: token signature, TSA certificate, message imprint over the
+/// recomputed input and TSA validity at genTime.
+pub fn verify_timestamps(cms_der: &[u8], detached: Option<&[u8]>) -> Result<(), String> {
+    let parts = parse_sd_parts(cms_der)?;
+    let mut extra_certs = Vec::new();
+    if let Some(certs) = &parts.certificates {
+        for t in der::children(certs.content)? {
+            if let Ok(cert) = Certificate::from_der(t.full) {
+                extra_certs.push(cert);
+            }
+        }
+    }
+    for si in &parts.signer_infos {
+        expect(*si, 0x30, "SignerInfo")?;
+        let fields = der::children(si.content)?;
+        let (sig_idx, unsigned_attrs) = split_signer(&fields)?;
+        for attr in &unsigned_attrs {
+            let (oid, values) = parse_attr(*attr)?;
+            let kind_label = match oid.as_str() {
+                OID_ATTR_ESC_TIMESTAMP => Some((XTimestampKind::Type1, "CAdES-X Type 1")),
+                OID_ATTR_CERT_CRL_TIMESTAMP => Some((XTimestampKind::Type2, "CAdES-X Type 2")),
+                _ => None,
+            };
+            if let Some((kind, label)) = kind_label {
+                let input = x_timestamp_input(&fields, sig_idx, &unsigned_attrs, kind)?;
+                for token in values {
+                    let info = token_tst_info(token)?;
+                    let alg = info.hash_alg().ok_or_else(|| {
+                        format!("CAdES: unsupported timestamp hash algorithm {}", info.hash_oid)
+                    })?;
+                    let digest = alg.digest(&input);
+                    crate::tsp::verify_token_bytes(
+                        token.full,
+                        &extra_certs,
+                        Some((alg, digest.as_slice())),
+                    )
+                    .map_err(|e| format!("CAdES: invalid {} timestamp: {}", label, e))?;
+                }
+            } else if oid == OID_ATTR_ARCHIVE_TIMESTAMP_V2 || oid == OID_ATTR_ARCHIVE_TIMESTAMP_V1 {
+                for token in values {
+                    let info = token_tst_info(token)?;
+                    let alg = info.hash_alg().ok_or_else(|| {
+                        format!("CAdES: unsupported timestamp hash algorithm {}", info.hash_oid)
+                    })?;
+                    let kept = filter_archive_attrs(&unsigned_attrs, info.gen_time);
+                    let input =
+                        archive_input(&parts, detached, &fields, sig_idx, Some(&kept), true)?;
+                    let digest = alg.digest(&input);
+                    let ok = crate::tsp::verify_token_bytes(
+                        token.full,
+                        &extra_certs,
+                        Some((alg, digest.as_slice())),
+                    )
+                    .is_ok();
+                    if !ok {
+                        // Legacy (ETSI TS 101 733 1.8.3) omitted the [1] SET tag
+                        // and length of unsignedAttrs from the archive input.
+                        let input_legacy = archive_input(
+                            &parts,
+                            detached,
+                            &fields,
+                            sig_idx,
+                            Some(&kept),
+                            false,
+                        )?;
+                        let digest_legacy = alg.digest(&input_legacy);
+                        crate::tsp::verify_token_bytes(
+                            token.full,
+                            &extra_certs,
+                            Some((alg, digest_legacy.as_slice())),
+                        )
+                        .map_err(|e| format!("CAdES: invalid archive timestamp: {}", e))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_unsigned_attrs(si: Tlv<'_>) -> Result<Vec<Tlv<'_>>, String> {
     expect(si, 0x30, "SignerInfo")?;
     let fields = der::children(si.content)?;
@@ -402,6 +859,20 @@ pub fn extract_validation_values(cms_der: &[u8]) -> Result<ValidationValues, Str
                 }
                 OID_ATTR_CERT_VALUES => parse_cert_values(value, &mut out)?,
                 OID_ATTR_REVOCATION_VALUES => parse_rev_values(value, &mut out)?,
+                OID_ATTR_ESC_TIMESTAMP => {
+                    expect(value, 0x30, "TimeStampToken")?;
+                    out.has_esc_timestamp = true;
+                }
+                OID_ATTR_CERT_CRL_TIMESTAMP => {
+                    expect(value, 0x30, "TimeStampToken")?;
+                    out.has_cert_crl_timestamp = true;
+                }
+                OID_ATTR_ARCHIVE_TIMESTAMP_V2 | OID_ATTR_ARCHIVE_TIMESTAMP_V1 => {
+                    for v in &values {
+                        expect(*v, 0x30, "ArchiveTimeStampToken")?;
+                    }
+                    out.archive_timestamp_count += values.len();
+                }
                 _ => {}
             }
         }
@@ -502,6 +973,124 @@ mod tests {
         assert!(vals2.has_cert_refs);
         assert_eq!(vals2.cert_refs_count, 0);
         assert_eq!(vals2.revocation_refs_count, 1);
+    }
+
+    #[test]
+    fn cades_x_type1_type2_and_archive_timestamps() {
+        let key = PrivateKey::generate(Curve::P256A).unwrap();
+        let cert_der =
+            x509::create_self_signed(&key, "CN=X Signer, O=gostcp, C=RU", 30, false).unwrap();
+        let cert = Certificate::from_der(&cert_der).unwrap();
+        let data = b"timestamps for cades-x and cades-a";
+        let sig = cms::sign(&key, &cert, data, &SignOptions::default()).unwrap();
+
+        let ca_key = PrivateKey::generate(Curve::P256A).unwrap();
+        let ca_der =
+            x509::create_self_signed(&ca_key, "CN=X CA, O=gostcp, C=RU", 30, true).unwrap();
+        let ca = Certificate::from_der(&ca_der).unwrap();
+        let now = der::now_unix();
+        let crl_der = crate::crl::create_crl(
+            &ca_key,
+            &ca,
+            now - 60,
+            now + 3600,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+        let resp_der = crate::ocsp::create_response(
+            &ca,
+            &ca_key,
+            &ca,
+            &[crate::ocsp::OcspItem {
+                serial: cert.serial.clone(),
+                status: crate::ocsp::CertStatus::Good,
+                revocation_time: None,
+                revocation_reason: None,
+                this_update: None,
+                next_update: None,
+            }],
+            now,
+            Some(now + 3600),
+            true,
+        )
+        .unwrap();
+        let oresp = OcspResponse::from_der(&resp_der).unwrap();
+        let ocsp_basic = oresp.basic_der.clone().unwrap();
+        let lt = add_validation_values(
+            &sig,
+            &[ca.clone()],
+            &[crl_der.clone()],
+            &[ocsp_basic],
+        )
+        .unwrap();
+
+        let tsa_key = PrivateKey::generate(Curve::P256A).unwrap();
+        let tsa_der = x509::create_self_signed(&tsa_key, "CN=X TSA, O=gostcp, C=RU", 30, false)
+            .unwrap();
+        let tsa_cert = Certificate::from_der(&tsa_der).unwrap();
+
+        // CAdES-X Type 1 over signature + signature-time-stamp (absent) + refs.
+        let x1 = add_x_timestamp(&lt, &tsa_key, &tsa_cert, XTimestampKind::Type1).unwrap();
+        assert_eq!(cms::verify(&x1, None, &[]).unwrap().len(), 1);
+        let vals = extract_validation_values(&x1).unwrap();
+        assert!(vals.has_esc_timestamp);
+        assert!(!vals.has_cert_crl_timestamp);
+        assert_eq!(vals.archive_timestamp_count, 0);
+        verify_timestamps(&x1, None).unwrap();
+        // Duplicate Type 1 is rejected.
+        assert!(add_x_timestamp(&x1, &tsa_key, &tsa_cert, XTimestampKind::Type1).is_err());
+
+        // CAdES-X Type 2 over the references.
+        let x2 = add_x_timestamp(&x1, &tsa_key, &tsa_cert, XTimestampKind::Type2).unwrap();
+        assert_eq!(cms::verify(&x2, None, &[]).unwrap().len(), 1);
+        let vals = extract_validation_values(&x2).unwrap();
+        assert!(vals.has_esc_timestamp);
+        assert!(vals.has_cert_crl_timestamp);
+        verify_timestamps(&x2, None).unwrap();
+
+        // CAdES-A archive timestamps.
+        let a1 = add_archive_timestamp(&x2, &tsa_key, &tsa_cert, None).unwrap();
+        assert_eq!(cms::verify(&a1, None, &[]).unwrap().len(), 1);
+        assert_eq!(extract_validation_values(&a1).unwrap().archive_timestamp_count, 1);
+        verify_timestamps(&a1, None).unwrap();
+
+        // Second archive timestamp (same-second genTime is handled consistently).
+        let a2 = add_archive_timestamp(&a1, &tsa_key, &tsa_cert, None).unwrap();
+        assert_eq!(cms::verify(&a2, None, &[]).unwrap().len(), 1);
+        assert_eq!(extract_validation_values(&a2).unwrap().archive_timestamp_count, 2);
+        verify_timestamps(&a2, None).unwrap();
+
+        // Archive timestamp on a bare CAdES-BES signature (no unsigned attrs yet).
+        let bare_a = add_archive_timestamp(&sig, &tsa_key, &tsa_cert, None).unwrap();
+        assert_eq!(cms::verify(&bare_a, None, &[]).unwrap().len(), 1);
+        assert_eq!(
+            extract_validation_values(&bare_a).unwrap().archive_timestamp_count,
+            1
+        );
+        verify_timestamps(&bare_a, None).unwrap();
+
+        // Detached signature: external content is required and covered.
+        let det_sig = cms::sign(
+            &key,
+            &cert,
+            data,
+            &SignOptions {
+                detached: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(add_archive_timestamp(&det_sig, &tsa_key, &tsa_cert, None).is_err());
+        let det_a = add_archive_timestamp(&det_sig, &tsa_key, &tsa_cert, Some(data)).unwrap();
+        assert_eq!(cms::verify(&det_a, Some(data), &[]).unwrap().len(), 1);
+        verify_timestamps(&det_a, Some(data)).unwrap();
+        assert!(verify_timestamps(&det_a, None).is_err());
+
+        // Wrong TSA key / mismatched certificate is rejected.
+        let other_key = PrivateKey::generate(Curve::P256A).unwrap();
+        assert!(add_x_timestamp(&lt, &other_key, &tsa_cert, XTimestampKind::Type1).is_err());
+        assert!(add_archive_timestamp(&lt, &other_key, &tsa_cert, None).is_err());
     }
 
     #[test]

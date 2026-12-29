@@ -495,6 +495,25 @@ enum CmsCmd {
         /// OCSP response file(s) to embed in revocation-values; repeatable
         #[arg(long = "ocsp")]
         ocsp: Vec<PathBuf>,
+        /// Add a CAdES-X Type 1 timestamp (id-aa-ets-escTimeStamp) over the signature,
+        /// signature timestamp and references
+        #[arg(long)]
+        cades_x_type1: bool,
+        /// Add a CAdES-X Type 2 timestamp (id-aa-ets-certCRLTimestamp) over the references
+        #[arg(long)]
+        cades_x_type2: bool,
+        /// Add a CAdES-A archive timestamp (id-aa-ets-archiveTimestampV2)
+        #[arg(long)]
+        cades_a: bool,
+        /// TSA certificate for CAdES-X / CAdES-A timestamps
+        #[arg(long)]
+        tsa_cert: Option<PathBuf>,
+        /// TSA private key for CAdES-X / CAdES-A timestamps
+        #[arg(long)]
+        tsa_key: Option<PathBuf>,
+        /// Detached content file (required for an archive timestamp on a detached signature)
+        #[arg(long)]
+        detached: Option<PathBuf>,
         #[arg(short, long, default_value = "signature-lt.p7s")]
         out: PathBuf,
         /// Write PEM ("CMS") instead of DER
@@ -1995,6 +2014,12 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
             cert,
             crl: crl_files,
             ocsp: ocsp_files,
+            cades_x_type1,
+            cades_x_type2,
+            cades_a,
+            tsa_cert,
+            tsa_key,
+            detached,
             out,
             pem,
             force,
@@ -2021,20 +2046,84 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                     .ok_or_else(|| format!("{}: no BasicOCSPResponse in OCSP response", p.display()))?;
                 ocsp_basic.push(basic);
             }
-            let der_bytes =
-                cades::add_validation_values(&cms_data, &certs, &crl_ders, &ocsp_basic)?;
+            let has_values = !certs.is_empty() || !crl_ders.is_empty() || !ocsp_basic.is_empty();
+            let has_ts = cades_x_type1 || cades_x_type2 || cades_a;
+            if !has_values && !has_ts {
+                return Err(
+                    "CAdES: nothing to add (give --cert/--crl/--ocsp and/or --cades-x-type1/--cades-x-type2/--cades-a)"
+                        .into(),
+                );
+            }
+            if has_ts && (tsa_cert.is_none() || tsa_key.is_none()) {
+                return Err(
+                    "CAdES: --tsa-cert and --tsa-key are required for CAdES-X / CAdES-A timestamps"
+                        .into(),
+                );
+            }
+            if !has_ts && (tsa_cert.is_some() || tsa_key.is_some()) {
+                return Err(
+                    "CAdES: --tsa-cert/--tsa-key require --cades-x-type1, --cades-x-type2 or --cades-a"
+                        .into(),
+                );
+            }
+            let mut der_bytes = cms_data;
+            if has_values {
+                der_bytes =
+                    cades::add_validation_values(&der_bytes, &certs, &crl_ders, &ocsp_basic)?;
+            }
+            if has_ts {
+                let tsa_cert_obj = load_cert(tsa_cert.as_ref().unwrap())?;
+                let tsa_key_obj = load_key(tsa_key.as_ref().unwrap(), password)?;
+                if cades_x_type1 {
+                    der_bytes = cades::add_x_timestamp(
+                        &der_bytes,
+                        &tsa_key_obj,
+                        &tsa_cert_obj,
+                        cades::XTimestampKind::Type1,
+                    )?;
+                }
+                if cades_x_type2 {
+                    der_bytes = cades::add_x_timestamp(
+                        &der_bytes,
+                        &tsa_key_obj,
+                        &tsa_cert_obj,
+                        cades::XTimestampKind::Type2,
+                    )?;
+                }
+                if cades_a {
+                    let detached_data = match &detached {
+                        Some(p) => Some(read(p)?),
+                        None => None,
+                    };
+                    der_bytes = cades::add_archive_timestamp(
+                        &der_bytes,
+                        &tsa_key_obj,
+                        &tsa_cert_obj,
+                        detached_data.as_deref(),
+                    )?;
+                }
+            }
             if pem {
                 write(&out, pem::encode("CMS", &der_bytes).as_bytes(), force)?;
             } else {
                 write(&out, &der_bytes, force)?;
             }
-            println!("CAdES validation values added: {}", out.display());
+            println!("CAdES data added: {}", out.display());
             println!(
                 "Embedded  : {} certificate(s), {} CRL(s), {} OCSP response(s)",
                 certs.len(),
                 crl_ders.len(),
                 ocsp_basic.len()
             );
+            if cades_x_type1 {
+                println!("Timestamp : CAdES-X Type 1 (escTimeStamp)");
+            }
+            if cades_x_type2 {
+                println!("Timestamp : CAdES-X Type 2 (certCRLTimestamp)");
+            }
+            if cades_a {
+                println!("Timestamp : CAdES-A (archive timestamp)");
+            }
             Ok(())
         }
         CmsCmd::Verify {
@@ -2090,6 +2179,7 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                 .map(|p| load_cert(p))
                 .collect::<Result<Vec<_>, _>>()?;
             let results = cms::verify(&cms_data, detached_data.as_deref(), &extra_certs)?;
+            cades::verify_timestamps(&cms_data, detached_data.as_deref())?;
 
             for r in &results {
                 let signer_cert = r.signer_cert.as_ref().unwrap();
@@ -2232,7 +2322,12 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                         );
                         println!("Profile   : CAdES-T (signature timestamp present)");
                     }
-                    if !embedded.is_empty() {
+                    let has_validation_data = !embedded.certificates.is_empty()
+                        || !embedded.crls.is_empty()
+                        || !embedded.ocsps.is_empty()
+                        || embedded.has_cert_refs
+                        || embedded.has_revocation_refs;
+                    if has_validation_data {
                         println!(
                             "Validation: embedded {} certificate(s), {} CRL(s), {} OCSP response(s); refs: {} cert, {} rev",
                             embedded.certificates.len(),
@@ -2240,6 +2335,18 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                             embedded.ocsps.len(),
                             embedded.cert_refs_count,
                             embedded.revocation_refs_count
+                        );
+                    }
+                    if embedded.has_esc_timestamp {
+                        println!("X-Type    : CAdES-X Type 1 (escTimeStamp present)");
+                    }
+                    if embedded.has_cert_crl_timestamp {
+                        println!("X-Type    : CAdES-X Type 2 (certCRLTimestamp present)");
+                    }
+                    if embedded.archive_timestamp_count > 0 {
+                        println!(
+                            "Archive   : CAdES-A ({} archive timestamp(s))",
+                            embedded.archive_timestamp_count
                         );
                     }
                     if !ca_certs.is_empty() {

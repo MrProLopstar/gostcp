@@ -442,6 +442,29 @@ try {
     $tVerify = & $exe cms verify sig-cades-t.p7s --ca cert256.der
     Check "cms sign --tsa-cert/--tsa-key produces verifiable CAdES-T" (($LASTEXITCODE -eq 0) -and ($tVerify -match "CAdES-T"))
     Verify-Cms "CMS attached, CAdES-T (signature timestamp)" "sig-cades-t.p7s"
+
+    Write-Host "`n--- CAdES-X Type 1/2 and CAdES-A archive timestamps ---"
+    Run-Gost cms add-validation sig-leaf2.p7s --cert inter.pem --cert root.pem --ocsp ocsp-leaf-good.der --cades-x-type1 --tsa-cert root.pem --tsa-key root.key -o sig-leaf2-x1.p7s --force
+    $x1Out = & $exe cms verify sig-leaf2-x1.p7s --ca root.pem
+    Check "cms add-validation --cades-x-type1 adds CAdES-X Type 1 timestamp" (($LASTEXITCODE -eq 0) -and (($x1Out -join "`n") -match "CAdES-X Type 1"))
+    Verify-Cms "CMS with CAdES-X Type 1 (escTimeStamp)" "sig-leaf2-x1.p7s"
+    Run-Gost cms add-validation sig-leaf2.p7s --cert inter.pem --cert root.pem --ocsp ocsp-leaf-good.der --cades-x-type2 --tsa-cert root.pem --tsa-key root.key -o sig-leaf2-x2.p7s --force
+    $x2Out = & $exe cms verify sig-leaf2-x2.p7s --ca root.pem
+    Check "cms add-validation --cades-x-type2 adds CAdES-X Type 2 timestamp" (($LASTEXITCODE -eq 0) -and (($x2Out -join "`n") -match "CAdES-X Type 2"))
+    Verify-Cms "CMS with CAdES-X Type 2 (certCRLTimestamp)" "sig-leaf2-x2.p7s"
+    Run-Gost cms add-validation sig-leaf2-x1.p7s --cades-x-type2 --cades-a --tsa-cert root.pem --tsa-key root.key -o sig-leaf2-x12a.p7s --force
+    $xaOut = & $exe cms verify sig-leaf2-x12a.p7s --ca root.pem
+    $xaText = $xaOut -join "`n"
+    Check "CAdES-X Long Type 1+2 -> CAdES-A archive timestamp verifies" (($LASTEXITCODE -eq 0) -and ($xaText -match "CAdES-A") -and ($xaText -match "CAdES-X Type 1") -and ($xaText -match "CAdES-X Type 2"))
+    Verify-Cms "CMS with CAdES-X Type 1/2 and CAdES-A" "sig-leaf2-x12a.p7s"
+    Run-Gost cms add-validation sig-leaf2-x12a.p7s --cades-a --tsa-cert root.pem --tsa-key root.key -o sig-leaf2-a2.p7s --force
+    $a2Out = & $exe cms verify sig-leaf2-a2.p7s --ca root.pem
+    Check "second CAdES-A archive timestamp chains over the first" (($LASTEXITCODE -eq 0) -and (($a2Out -join "`n") -match "2 archive timestamp"))
+    Run-Gost cms sign message.txt --key leaf2.key --cert leaf2.pem --detached -o sig-leaf2-det.p7s --force
+    Run-Gost cms add-validation sig-leaf2-det.p7s --cert inter.pem --cert root.pem --ocsp ocsp-leaf-good.der --detached message.txt --cades-a --tsa-cert root.pem --tsa-key root.key -o sig-leaf2-det-a.p7s --force
+    $detOut = & $exe cms verify sig-leaf2-det-a.p7s --ca root.pem --detached message.txt
+    Check "detached signature with CAdES-A archive timestamp verifies with content" (($LASTEXITCODE -eq 0) -and (($detOut -join "`n") -match "CAdES-A"))
+    Verify-Cms "CMS detached with CAdES-A archive timestamp" "sig-leaf2-det-a.p7s" "message.txt" -Detached
 }
 finally {
     Pop-Location

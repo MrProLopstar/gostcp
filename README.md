@@ -8,7 +8,7 @@
 паролем (PBES2/PBKDF2, RFC 9337) и контейнеры PKCS#12/PFX (RFC 9548 и импорт PFX КриптоПро CSP).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.14.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + все наборы параметров 256/512, равномерная лестница ECC)**. Лицензия: **MIT**.
+Статус: **v0.15.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + CAdES-X Type 1/2 + CAdES-A + все наборы параметров 256/512, равномерная лестница ECC)**. Лицензия: **MIT**.
 
 ---
 
@@ -31,6 +31,7 @@
 | CRL (X.509 v2, в т.ч. CRL КриптоПро): разбор, проверка подписи и срока, выпуск CRL мини-CA, проверка отзыва сертификата и подписанта CMS | `gostcp crl info`, `crl verify`, `crl issue`, `cert verify --crl`, `cms verify --crl` |
 | OCSP (RFC 6960): запросы, разбор и проверка BasicOCSPResponse, выпуск ответа (good/revoked/unknown), делегированный responder с EKU `id-kp-OCSPSigning`, проверка отзыва сертификата (`cert verify --ocsp`) и подписанта CMS (`cms verify --ocsp [--responder cert]`) | `gostcp ocsp request`, `ocsp info`, `ocsp verify`, `ocsp issue`, `cert verify --ocsp`, `cms verify --ocsp` |
 | CAdES-X Long / LT: `complete-certificate-references` (`...2.21`, OtherCertID), `complete-revocation-references` (`...2.22`, CrlOcspRef с ссылками на CRL/OCSP), `certificate-values` (`...2.23`, цепочка CA) и `revocation-values` (`...2.24`, CRL и BasicOCSPResponse) в `unsignedAttrs`; `cms verify` использует встроенные сертификаты для цепочки и встроенные CRL/OCSP для проверки отзыва | `gostcp cms add-validation --cert ... --crl ... --ocsp ...`, `cms verify` |
+| CAdES-X Type 1/2 и CAdES-A: метки времени `escTimeStamp` (`...2.25`, значение подписи + метка подписи + ссылки) и `certCRLTimestamp` (`...2.26`, ссылки), архивная метка `archiveTimestampV2` (`...2.48`, `encapContentInfo` + внешний контент + `certificates`/`crls` + `SignerInfo` без более поздних архивных меток); `cms verify` проверяет подпись TSA и imprint каждой метки | `gostcp cms add-validation --cades-x-type1\|--cades-x-type2\|--cades-a --tsa-cert ... --tsa-key ... [--detached ...]`, `cms verify` |
 | Метки времени RFC 3161 (TSP): запросы TimeStampReq, разбор и проверка TimeStampResp/токена (CMS SignedData с `id-ct-TSTInfo`), выпуск ответа TSA, проверка imprint/nonce/цепочки; CAdES-T — метка времени подписи в `unsignedAttrs` (`--tsa-cert`/`--tsa-key`) и её проверка в `cms verify` | `gostcp tsp request`, `tsp info`, `tsp verify`, `tsp issue`, `cms sign --tsa-cert ... --tsa-key ...` |
 
 ### Проверено эталонными векторами и реальным КриптоПро CSP
@@ -45,7 +46,7 @@
 - **ГОСТ Р 34.11-94** — совпадает с `csptest -hash -alg GOST94_256`.
 - **Реальный CRL УЦ ФНС** (14 058 записей, CRL number 0x0CCE, подпись 2012-256): `gostcp crl info` разбирает, `gostcp crl verify` подтверждает подпись сертификатом УЦ ФНС.
 - **TC26 CMS из gost-engine** (`tcl_tests/tc26_cms`): `gostcp cms decrypt` расшифровывает `encrypted_keyagree_a211.pem` (KARI + Кузнечик kexp15, 512 бит), `encrypted_keyagree_a221.pem` (KARI + Магма kexp15, 256 бит Edwards, `--originator`), `encrypted_keytrans_a231.pem`, `encrypted_keytrans_a241.pem`, `encrypted_keytrans_r1323565_a74.pem` (KTRI + kexp15, Кузнечик/Магма ACPKM(-OMAC)) — результат совпадает с `plain/text_decrypted.plain`; `cms digest-verify` проверяет `hashed_a311.pem`/`hashed_a321.pem` (Стрибог-256/512); `cms decrypt-data` расшифровывает `encrypted_kuznyechik_a421.pem` и `encrypted_magma_a411.pem` (ключ из `encryption_key.hex` — little-endian, т.е. в обратном порядке байт); KExp15/KImp15 проверены векторами R 1323565.1.017-2018 B.1/B.2.
-- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **107/107 PASS**:
+- **КриптоПро CSP 5.0** (`scripts/interop-cryptopro.ps1 -TestCryptoProEncrypt`) — **116/116 PASS**:
   - КриптоПро проверяет наши сертификаты **всех 11 наборов параметров** (256a/256ed/256b/256c/256d/512a/512b/512c, legacy 256a2001/256b2001/256c2001), CA, leaf от нашего CA (`-rc`) и подпись PKCS#10 (`-rc -req`);
   - КриптоПро проверяет наши CMS-подписи: attached/detached 256a, `--cades-strict`, attached/detached 512a, сертификат от CA, plain PKCS#7 `--no-attrs`, а также подписи на **256ed, 256b, 256c, 256d, 512b, 512c, 256a2001, 256b2001, 256c2001** (`-sfsign -verify`);
   - хеши Стрибог-256/512 совпадают с `csptest -hash -alg GOST12_256/512`;
@@ -57,7 +58,8 @@
   - TSP/CAdES-T: `tsp request` → `tsp issue` → `tsp verify` (imprint, nonce, цепочка; неверный nonce отклоняется); `cms sign --tsa-cert/--tsa-key` создаёт CAdES-T-подпись, `cms verify` подтверждает метку времени; КриптоПро (`-sfsign -verify`) проверяет CAdES-T-подпись с меткой времени;
   - TC26 CMS: `cms encrypt --tc26 kuznyechik|magma` (kexp15 + CTR-ACPKM-OMAC) → `cms decrypt` (включая Edwards-кривую `256ed` и несколько получателей), отказ при подмене OMAC-тега; `--tc26-kari` (KeyAgreeRecipientInfo) — одиночный и несколько получателей;
   - DigestedData: `cms digest` (Стрибог-512) → `cms digest-verify`, отделённый контент (`--detached`), отказ при подмене дайджеста;
-  - CAdES-X Long/LT: `cms add-validation` с цепочкой CA и OCSP/CRL → `cms verify --ca root` без `--cert`/`--ocsp` строит цепочку и проверяет отзыв по встроенным данным; добавлены `complete-certificate-references` и `complete-revocation-references` (2 cert refs, 3 CrlOcspRef); отказ при отозванном по встроенному OCSP; КриптоПро проверяет подпись с добавленными unsigned-атрибутами.
+  - CAdES-X Long/LT: `cms add-validation` с цепочкой CA и OCSP/CRL → `cms verify --ca root` без `--cert`/`--ocsp` строит цепочку и проверяет отзыв по встроенным данным; добавлены `complete-certificate-references` и `complete-revocation-references` (2 cert refs, 3 CrlOcspRef); отказ при отозванном по встроенному OCSP; КриптоПро проверяет подпись с добавленными unsigned-атрибутами;
+  - CAdES-X Type 1/2 и CAdES-A: `cms add-validation --cades-x-type1`/`--cades-x-type2`/`--cades-a` с локальным TSA → `cms verify` проверяет imprint и подпись каждой метки (включая цепочку из двух архивных меток «2 archive timestamp(s)» и отсоединённую подпись с `--detached`); КриптоПро (`-sfsign -verify`) принимает подписи с CAdES-X/CAdES-A-атрибутами.
 
 ## Чего пока нет
 
@@ -66,7 +68,7 @@
 - **Импорт PFX КриптоПро** реализован по проверенному декодеру gost-engine (`gost_cryptopro_keybag.c`) и покрыт синтетическим тестом, но в этом репозитории ещё не проверялся на реальном PFX, экспортированном `certmgr -export -pfx`; **экспорт PFX в формате, который примет КриптоПро CSP**, не проверялся (наш экспорт — RFC 9548-стиль, читается `gostcp` и должен читаться OpenSSL+gost-engine);
 - **MAC legacy-PFX** (SHA-1 / ГОСТ Р 34.11-94 в `MacData`) при импорте не проверяется — поддерживается только HMAC-Streebog-512 (RFC 9548); целостность ключа КриптоПро подтверждается только разбором PKCS#8 и MAC обёртки CEK не проверяется (как и в gost-engine);
 - KeyAgreeRecipientInfo / kexp15 (TC26-конверты из gost-engine), Магма-PFX только читается (экспорт PFX использует Кузнечик); параметризованные варианты ГОСТ Р 34.11-94 (тестовый и др.) не добавлены — используется CryptoPro-набор;
-- метки времени CAdES-X Type 1/2 (`id-aa-ets-escTimeStamp`/`id-aa-ets-certCRLTimestamp` на references) и CAdES-A (archive-time-stamp), архивы ASiC, XMLDSig, S/MIME-обвязка; автоматическая загрузка CRL/OCSP/TSA по сети не реализована (используются локальные файлы и локальный TSA); встраивание во внешнюю метку времени в CMS выполняется локальным TSA (`--tsa-cert`/`--tsa-key`), отдельной команды «прикрепить готовый токен к подписи» пока нет;
+- архивы ASiC, XMLDSig, S/MIME-обвязка; автоматическая загрузка CRL/OCSP/TSA по сети не реализована (используются локальные файлы и локальный TSA); встраивание во внешнюю метку времени в CMS выполняется локальным TSA (`--tsa-cert`/`--tsa-key`), отдельной команды «прикрепить готовый токен к подписи» пока нет; метки CAdES-X/CAdES-A проверяются на целостность imprint и подпись TSA, но без отдельной проверки цепочки TSA до доверенного корня;
 - **constant-time** арифметика: скалярное умножение переведено на равномерную лестницу double-and-add-always с безветвевым выбором и обращением по Ферма (убраны ветвления по битам скаляра и переменное время алгоритма Евклида), но сами операции `num-bigint` не формально constant-time — для строгих требований нужен фиксированный constant-time бэкенд и аудит;
 - ГОСТ TLS, PKCS#11 (токены), Windows CNG/CryptoAPI-провайдер, браузерный плагин.
 
@@ -74,9 +76,9 @@
 
 ```powershell
 cargo build --release        # бинарник: target\release\gostcp.exe
-cargo test                   # 57 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
-cargo test --release         # все 59 тестов, ~2 с
-pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 107 кросс-проверок с КриптоПро
+cargo test                   # 58 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
+cargo test --release         # все 60 тестов, ~2 с
+pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 116 кросс-проверок с КриптоПро
 ```
 
 Для скрипта нужен установленный КриптоПро CSP (`csptest.exe`, путь по умолчанию
@@ -143,6 +145,10 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
 # CAdES-X Long/LT: встроить сертификаты CA, CRL и OCSP в подпись
 gostcp cms add-validation doc.pdf.sig --cert inter.pem --cert root.pem --crl ca.crl --ocsp ocsp.der -o doc.pdf-lt.sig
 gostcp cms verify doc.pdf-lt.sig --ca root.pem
+# CAdES-X Type 1/2 и CAdES-A (метки времени на ссылки и архивная метка)
+gostcp cms add-validation doc.pdf-lt.sig --cades-x-type1 --tsa-cert tsa.pem --tsa-key tsa.key -o doc.pdf-x1.sig
+gostcp cms add-validation doc.pdf-x1.sig --cades-a --tsa-cert tsa.pem --tsa-key tsa.key -o doc.pdf-a.sig
+gostcp cms verify doc.pdf-a.sig --ca root.pem
 
 # 9. TC26 CMS (kexp15 + CTR-ACPKM-OMAC)
 gostcp cms encrypt doc.pdf --recipient cert.pem --tc26 kuznyechik -o doc.p7m
@@ -269,6 +275,17 @@ gostcp cms verify doc.pdf.sig --ca ca.pem
   CertificateList, ocspVals [1] EXPLICIT SEQUENCE OF BasicOCSPResponse }`; модуль RFC 5126 — EXPLICIT TAGS).
   `cms verify` извлекает встроенные значения: сертификаты CA используются как промежуточные для цепочки,
   CRL и BasicOCSPResponse — для проверки отзыва подписанта (наравне с `--crl`/`--ocsp`).
+- **CAdES-X Type 1/2 и CAdES-A (RFC 5126 §6.3.5, §6.3.6, §6.4.1).**
+  `id-aa-ets-escTimeStamp` (`...2.25`) — метка TSA над конкатенацией значения `SignerInfo.signature`,
+  содержимого `signature-time-stamp` (без внешнего SEQUENCE, если атрибут есть),
+  `complete-certificate-references` и `complete-revocation-references` (attrType + attrValues, без
+  внешнего SEQUENCE); `id-aa-ets-certCRLTimestamp` (`...2.26`) — над содержимым двух атрибутов ссылок.
+  Архивная метка `id-aa-ets-archiveTimestampV2` (`...2.48`) покрывает DER `encapContentInfo`, внешний
+  контент отсоединённой подписи (если `eContent` отсутствует), элементы `certificates` и `crls`, а также
+  все элементы `SignerInfo` с `unsignedAttrs [1]`, из которого исключены архивные метки с `genTime` не
+  раньше текущей (так работает цепочка последовательных архивных меток). `cms verify` проверяет подписи
+  TSA и imprint всех X- и архивных меток (для архивных принимается и legacy-вариант без тега/длины `[1]`
+  SET OF из ETSI TS 101 733 1.8.3).
 - **Ограничения.** Сертификаты/CMS из gost-engine `tcl_tests/tc26_cms` с Edwards-ключами читаются и проверяются;
   TC26-шифрование (`--tc26`) создаёт `KeyTransRecipientInfo` + kexp15; с `--tc26-kari` — `KeyAgreeRecipientInfo`
   с временным `originatorKey [1]` (по одному KARI на получателя); расшифровка также поддерживает статический
@@ -318,14 +335,14 @@ src/
   pkcs8.rs              PKCS#8 ключи (обычные и зашифрованные паролем)
   pkcs12.rs             PFX: создание/разбор (RFC 9548), импорт PFX КриптоПро
   cryptopro_keybag.rs   декодер проприетарного keybag КриптоПро (OID 1.2.840.113549.1.12.1.80)
-  cades.rs              CAdES-X Long/LT: certificate-values и revocation-values
+  cades.rs              CAdES-X Long/LT, CAdES-X Type 1/2 и CAdES-A: ссылки, значения и метки времени
   crl.rs                CRL: разбор, проверка подписи/срока, выпуск
   ocsp.rs               OCSP (RFC 6960): запросы, ответы, проверка подписи, выпуск
   tsp.rs                RFC 3161 TSP: запросы, ответы, токены меток времени, TSA
   pem.rs                PEM
   main.rs               CLI (clap)
 scripts/
-  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (107 проверок)
+  interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (116 проверок)
 ```
 
 ## Дорожная карта
@@ -348,10 +365,11 @@ scripts/
 - [x] CMS DigestedData (создание/проверка) и EncryptedData (расшифровка с явным ключом)
 - [x] ECC: равномерная лестница double-and-add-always, безветвевой выбор, обращение по Ферма (арифметика `num-bigint` при этом не формально constant-time)
 - [x] CAdES-X Long/LT: complete-certificate-references, complete-revocation-references, certificate-values, revocation-values; использование встроенных данных в `cms verify`
-- [ ] Метки времени CAdES-X Type 1/2, CAdES-A, ГОСТ TLS, PKCS#11, фиксированный constant-time ECC-бэкенд
+- [x] CAdES-X Type 1/2 и CAdES-A: метки времени escTimeStamp/certCRLTimestamp и archiveTimestampV2, проверка imprint в `cms verify`
+- [ ] ГОСТ TLS, PKCS#11, фиксированный constant-time ECC-бэкенд
 
 **M3 — инфраструктура**
-CAdES-X/LT, ГОСТ TLS 1.2/1.3, PKCS#11 (Рутокен, JaCarta), ASiC, XMLDSig.
+CAdES-X/LT/A, ГОСТ TLS 1.2/1.3, PKCS#11 (Рутокен, JaCarta), ASiC, XMLDSig.
 
 **M4 — «полноценная замена КриптоПро CSP»**
 Windows CNG/CryptoAPI-провайдер, браузерное расширение для подписи на сайтах, constant-time

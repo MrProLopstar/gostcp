@@ -1322,6 +1322,17 @@ pub fn decrypt_with_originator(
     let session_key = session_key
         .ok_or_else(|| format!("CMS: cannot decrypt for this key: {}", last_err))?;
 
+    decrypt_content(enc_content_info, &env[3..], &session_key)
+}
+
+/// Decrypt EncryptedContentInfo content (shared by EnvelopedData and
+/// EncryptedData). `unprotected` are the unprotectedAttrs (TC26 CMS stores
+/// the encrypted OMAC tag there).
+fn decrypt_content(
+    enc_content_info: Tlv<'_>,
+    unprotected: &[Tlv<'_>],
+    session_key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
     let parts = der::ber_children(enc_content_info.content)?;
     if parts.len() < 3 {
         return Err("CMS: bad EncryptedContentInfo".into());
@@ -1365,7 +1376,7 @@ pub fn decrypt_with_originator(
         let param_oid = der::tlv_oid(pp[1])?;
         let sbox = sbox_for_param_oid(&param_oid)
             .ok_or_else(|| format!("CMS: unsupported cipher parameter set {}", param_oid))?;
-        let mut cfb = Gost89Cfb::new(sbox, &session_key, iv);
+        let mut cfb = Gost89Cfb::new(sbox, session_key, iv);
         return Ok(cfb.process(&ciphertext, false));
     }
 
@@ -1389,11 +1400,9 @@ pub fn decrypt_with_originator(
         let ukm = ukm_tlv.content;
 
         // TC26 CMS stores the OMAC tag (encrypted with the continuing CTR
-        // keystream) in EnvelopedData unprotectedAttrs:
-        //   1.2.643.7.1.0.6.1.1 = id-tc26-cms-mac.
-        // gost-engine places the tag into EnvelopedData unprotectedAttrs.
+        // keystream) in unprotectedAttrs: 1.2.643.7.1.0.6.1.1 = id-tc26-cms-mac.
         let mut mac_attr: Option<Vec<u8>> = None;
-        for t in env.iter().skip(3) {
+        for t in unprotected {
             if t.tag == 0xa1 || t.tag == 0x31 {
                 for attr in der::ber_children(t.content)? {
                     if attr.tag != 0x30 {
@@ -1433,7 +1442,7 @@ pub fn decrypt_with_originator(
             if mac.len() != tag_len {
                 return Err(format!("CMS: MAC attribute length {} != {}", mac.len(), tag_len));
             }
-            let keys = crate::gost::hmac::kdf_tree_256(&session_key, b"kdf tree", seed, 1, 512);
+            let keys = crate::gost::hmac::kdf_tree_256(session_key, b"kdf tree", seed, 1, 512);
             if keys.len() < 64 {
                 return Err("CMS: KDF_TREE returned too few bytes".into());
             }
@@ -1474,17 +1483,155 @@ pub fn decrypt_with_originator(
             }
             let mut ukm16 = [0u8; 16];
             ukm16.copy_from_slice(ukm);
-            return crate::gost::kuznyechik::decrypt(&session_key, &ukm16, &ciphertext, false);
+            return crate::gost::kuznyechik::decrypt(session_key, &ukm16, &ciphertext, false);
         } else {
             if ukm.len() != 12 {
                 return Err(format!("CMS: Magma UKM must be 12 bytes (got {})", ukm.len()));
             }
             let mut ukm12 = [0u8; 12];
             ukm12.copy_from_slice(ukm);
-            return crate::gost::magma::decrypt(&session_key, &ukm12, &ciphertext, false);
+            return crate::gost::magma::decrypt(session_key, &ukm12, &ciphertext, false);
         }
     }
     Err(format!("CMS: unsupported content cipher {}", cipher_oid))
+}
+
+/// Decrypt a CMS EncryptedData (ContentInfo type 1.2.840.113549.1.7.6) with
+/// an explicitly known content encryption key.
+pub fn decrypt_encrypted_data(cms_der: &[u8], content_key: &[u8; 32]) -> Result<Vec<u8>, String> {
+    const OID_ENCRYPTED_DATA: &str = "1.2.840.113549.1.7.6";
+    let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
+    expect(outer, 0x30, "ContentInfo")?;
+    let ci = der::children(outer.content)?;
+    if ci.len() < 2 {
+        return Err("CMS: bad ContentInfo".into());
+    }
+    let content_type = der::tlv_oid(ci[0])?;
+    if content_type != OID_ENCRYPTED_DATA {
+        return Err(format!(
+            "CMS: not EncryptedData (content type {})",
+            content_type
+        ));
+    }
+    let inner = expect(ci[1], 0xa0, "[0] EXPLICIT EncryptedData")?;
+    let ed_tlv = parse_one(inner.content)?;
+    expect(ed_tlv, 0x30, "EncryptedData")?;
+    let fields = der::children(ed_tlv.content)?;
+    if fields.len() < 2 {
+        return Err("CMS: EncryptedData too short".into());
+    }
+    let enc_content_info = expect(fields[1], 0x30, "EncryptedContentInfo")?;
+    decrypt_content(enc_content_info, &fields[2..], content_key)
+}
+
+/// Create a CMS DigestedData (ContentInfo type 1.2.840.113549.1.7.5).
+pub fn create_digested_data(
+    data: &[u8],
+    alg: HashAlg,
+    detached: bool,
+) -> Result<Vec<u8>, String> {
+    const OID_DIGESTED_DATA: &str = "1.2.840.113549.1.7.5";
+    let digest = alg.digest(data);
+    let encap = if detached {
+        der::seq(&[der::oid(OID_DATA)])
+    } else {
+        der::seq(&[
+            der::oid(OID_DATA),
+            der::ctx(0, true, &der::octet_string(data)),
+        ])
+    };
+    let dd = der::seq(&[
+        der::integer_u64(0),
+        der::seq(&[der::oid(alg.oid())]),
+        encap,
+        der::octet_string(&digest),
+    ]);
+    Ok(der::seq(&[
+        der::oid(OID_DIGESTED_DATA),
+        der::ctx(0, true, &dd),
+    ]))
+}
+
+/// Verify a CMS DigestedData (ContentInfo type 1.2.840.113549.1.7.5).
+/// Returns the content bytes when the digest matches.
+pub fn verify_digested_data(cms_der: &[u8], detached: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    const OID_DIGESTED_DATA: &str = "1.2.840.113549.1.7.5";
+    let outer = parse_one(cms_der).map_err(|e| format!("CMS: {}", e))?;
+    expect(outer, 0x30, "ContentInfo")?;
+    let ci = der::children(outer.content)?;
+    if ci.len() < 2 {
+        return Err("CMS: bad ContentInfo".into());
+    }
+    let content_type = der::tlv_oid(ci[0])?;
+    if content_type != OID_DIGESTED_DATA {
+        return Err(format!(
+            "CMS: not DigestedData (content type {})",
+            content_type
+        ));
+    }
+    let inner = expect(ci[1], 0xa0, "[0] EXPLICIT DigestedData")?;
+    let dd_tlv = parse_one(inner.content)?;
+    expect(dd_tlv, 0x30, "DigestedData")?;
+    let fields = der::children(dd_tlv.content)?;
+    if fields.len() < 4 {
+        return Err("CMS: DigestedData too short".into());
+    }
+    let version = der::tlv_to_u64(fields[0])?;
+    if version != 0 {
+        return Err(format!("CMS: unsupported DigestedData version {}", version));
+    }
+    let alg_parts = der::children(expect(fields[1], 0x30, "digestAlgorithm")?.content)?;
+    let digest_oid = der::tlv_oid(*alg_parts.first().ok_or("CMS: empty digestAlgorithm")?)?;
+    let hash = HashAlg::from_oid(&digest_oid)
+        .ok_or_else(|| format!("CMS: unsupported digest algorithm {}", digest_oid))?;
+    let encap = expect(fields[2], 0x30, "EncapsulatedContentInfo")?;
+    let ep = der::children(encap.content)?;
+    let econtent_type = der::tlv_oid(*ep.first().ok_or("CMS: empty eContentInfo")?)?;
+    if econtent_type != OID_DATA {
+        return Err(format!(
+            "CMS: unsupported DigestedData content type {}",
+            econtent_type
+        ));
+    }
+    let embedded = if let Some(t) = ep.get(1) {
+        if t.tag == 0xa0 {
+            let oct = parse_one(t.content)?;
+            expect(oct, 0x04, "eContent OCTET STRING")?;
+            Some(oct.content.to_vec())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let content = match (&embedded, detached) {
+        (Some(emb), Some(det)) => {
+            if emb != det {
+                return Err("CMS: embedded content differs from detached data".into());
+            }
+            emb.clone()
+        }
+        (Some(emb), None) => emb.clone(),
+        (None, Some(det)) => det.to_vec(),
+        (None, None) => return Err("CMS: detached DigestedData, data must be supplied".into()),
+    };
+    let expected = expect(fields[3], 0x04, "digest")?.content;
+    if expected.len() != hash.size() {
+        return Err(format!(
+            "CMS: digest length {} does not match {}",
+            expected.len(),
+            hash.name()
+        ));
+    }
+    let actual = hash.digest(&content);
+    let mut diff = 0u8;
+    for i in 0..actual.len() {
+        diff |= actual[i] ^ expected[i];
+    }
+    if diff != 0 {
+        return Err("CMS: DigestedData digest does not match the content".into());
+    }
+    Ok(content)
 }
 
 #[cfg(test)]
@@ -1692,6 +1839,86 @@ mod tests {
         // 2001 curves are rejected in the TC26 profile.
         let (_, cert2001) = setup(Curve::P256A2001);
         assert!(encrypt_tc26(&[cert2001], b"x", Tc26Cipher::Kuznyechik).is_err());
+    }
+
+    #[test]
+    fn digested_data_verify() {
+        for alg in [HashAlg::Streebog256, HashAlg::Streebog512] {
+            let data: &[u8] = b"digest me";
+            let digest = alg.digest(data);
+            let encap = der::seq(&[
+                der::oid(OID_DATA),
+                der::ctx(0, true, &der::octet_string(data)),
+            ]);
+            let dd = der::seq(&[
+                der::integer_u64(0),
+                der::seq(&[der::oid(alg.oid())]),
+                encap,
+                der::octet_string(&digest),
+            ]);
+            let cms = der::seq(&[
+                der::oid("1.2.840.113549.1.7.5"),
+                der::ctx(0, true, &dd),
+            ]);
+            assert_eq!(verify_digested_data(&cms, None).unwrap(), data);
+            assert!(verify_digested_data(&cms, Some(b"other")).is_err());
+            let mut bad = cms.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 1;
+            assert!(verify_digested_data(&bad, None).is_err());
+
+            // Detached version.
+            let encap_det = der::seq(&[der::oid(OID_DATA)]);
+            let dd_det = der::seq(&[
+                der::integer_u64(0),
+                der::seq(&[der::oid(alg.oid())]),
+                encap_det,
+                der::octet_string(&digest),
+            ]);
+            let cms_det = der::seq(&[
+                der::oid("1.2.840.113549.1.7.5"),
+                der::ctx(0, true, &dd_det),
+            ]);
+            assert_eq!(verify_digested_data(&cms_det, Some(data)).unwrap(), data);
+            assert!(verify_digested_data(&cms_det, None).is_err());
+        }
+    }
+
+    #[test]
+    fn encrypted_data_with_explicit_key() {
+        let key = [0x33u8; 32];
+        let data: &[u8] = b"content only EncryptedData";
+        let ukm = [0x11u8; 16];
+        let iv: [u8; 8] = ukm[..8].try_into().unwrap();
+        let keys = crate::gost::hmac::kdf_tree_256(&key, b"kdf tree", &ukm[8..16], 1, 512);
+        let k1: [u8; 32] = keys[..32].try_into().unwrap();
+        let k2: [u8; 32] = keys[32..64].try_into().unwrap();
+        let tag = crate::gost::kuznyechik::omac(&k2, data);
+        let mut buf = data.to_vec();
+        buf.extend_from_slice(&tag);
+        let enc = crate::gost::kuznyechik::ctr_acpkm(&k1, &iv, &buf);
+        let (ct, etag) = enc.split_at(data.len());
+        let alg = der::seq(&[
+            der::oid(OID_KUZNYECHIK_CTR_ACPKM_OMAC),
+            der::seq(&[der::octet_string(&ukm)]),
+        ]);
+        let eci = der::seq(&[der::oid(OID_DATA), alg, tlv(0x80, ct)]);
+        let attr = der::seq(&[
+            der::oid("1.2.643.7.1.0.6.1.1"),
+            der::set(&[der::octet_string(etag)]),
+        ]);
+        let ed = der::seq(&[der::integer_u64(0), eci, tlv(0xa1, &attr)]);
+        let cms = der::seq(&[
+            der::oid("1.2.840.113549.1.7.6"),
+            der::ctx(0, true, &ed),
+        ]);
+        assert_eq!(decrypt_encrypted_data(&cms, &key).unwrap(), data);
+        let wrong = [0x44u8; 32];
+        assert!(decrypt_encrypted_data(&cms, &wrong).is_err());
+        let mut bad = cms.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(decrypt_encrypted_data(&bad, &key).is_err());
     }
 
     #[test]

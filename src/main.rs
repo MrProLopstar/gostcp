@@ -449,6 +449,38 @@ enum CmsCmd {
         #[arg(short, long)]
         force: bool,
     },
+    /// Decrypt a CMS EncryptedData file with an explicit 32-byte content key
+    DecryptData {
+        file: PathBuf,
+        /// Content encryption key (64 hex characters)
+        #[arg(long)]
+        content_key: String,
+        #[arg(short, long, default_value = "decrypted.bin")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Create a CMS DigestedData (hashed) file
+    Digest {
+        file: PathBuf,
+        /// Hash algorithm: streebog256 (default) or streebog512
+        #[arg(long, default_value = "streebog256")]
+        alg: String,
+        /// Do not embed the content (detached)
+        #[arg(long)]
+        detached: bool,
+        #[arg(short, long, default_value = "digested.p7d")]
+        out: PathBuf,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Verify a CMS DigestedData (hashed) file
+    DigestVerify {
+        file: PathBuf,
+        /// Content file for detached DigestedData
+        #[arg(long)]
+        detached: Option<PathBuf>,
+    },
     /// Verify a CMS SignedData signature
     Verify {
         /// Signature file (DER or PEM)
@@ -1871,6 +1903,63 @@ fn run_cms(cmd: CmsCmd, password: Option<&str>) -> Result<(), String> {
                 cms::decrypt_with_originator(&key, &cms_data, originator_cert.as_ref())?;
             write(&out, &plaintext, force)?;
             println!("Decrypted {} bytes -> {}", plaintext.len(), out.display());
+            Ok(())
+        }
+        CmsCmd::DecryptData {
+            file,
+            content_key,
+            out,
+            force,
+        } => {
+            let clean: String = content_key
+                .trim()
+                .trim_start_matches("0x")
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect();
+            let bytes = hex::decode(&clean).map_err(|e| format!("bad content key hex: {}", e))?;
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "content key must be 32 bytes (got {})",
+                    bytes.len()
+                ));
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            let cms_data = pem::der_or_pem(&read(&file)?)?;
+            let plaintext = cms::decrypt_encrypted_data(&cms_data, &key)?;
+            write(&out, &plaintext, force)?;
+            println!("Decrypted {} bytes -> {}", plaintext.len(), out.display());
+            Ok(())
+        }
+        CmsCmd::Digest {
+            file,
+            alg,
+            detached,
+            out,
+            force,
+        } => {
+            let alg = parse_hash_alg(&alg)?;
+            if alg == HashAlg::Gost94 {
+                return Err("DigestedData supports streebog256 or streebog512".into());
+            }
+            let data = read(&file)?;
+            let der_bytes = cms::create_digested_data(&data, alg, detached)?;
+            write(&out, &der_bytes, force)?;
+            println!("DigestedData created: {}", out.display());
+            println!("Hash alg  : {} ({})", alg.name(), alg.oid());
+            println!("Content   : {} bytes{}", data.len(), if detached { " (detached)" } else { "" });
+            Ok(())
+        }
+        CmsCmd::DigestVerify { file, detached } => {
+            let cms_data = pem::der_or_pem(&read(&file)?)?;
+            let det = match &detached {
+                Some(p) => Some(read(p)?),
+                None => None,
+            };
+            let content = cms::verify_digested_data(&cms_data, det.as_deref())?;
+            println!("Digest    : OK");
+            println!("Content   : {} bytes", content.len());
             Ok(())
         }
         CmsCmd::Verify {

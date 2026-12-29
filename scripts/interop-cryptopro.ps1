@@ -286,6 +286,18 @@ try {
     Check "TC26 CMS KARI multi-recipient decrypts with recipient 2 (512-bit)" `
         (($LASTEXITCODE -eq 0) -and ((Get-FileHash message.txt).Hash -eq (Get-FileHash tc26-kari-multi.dec).Hash))
 
+    Write-Host "`n--- CMS DigestedData ---"
+    Run-Gost cms digest message.txt --alg streebog512 -o message.p7d --force
+    & $exe cms digest-verify message.p7d | Out-Null
+    Check "cms digest (Streebog-512) -> cms digest-verify" ($LASTEXITCODE -eq 0)
+    Run-Gost cms digest message.txt --detached -o message-det.p7d --force
+    & $exe cms digest-verify message-det.p7d --detached message.txt | Out-Null
+    Check "detached cms digest-verify with content file" ($LASTEXITCODE -eq 0)
+    $ddBytes = [IO.File]::ReadAllBytes((Join-Path $work "message.p7d"))
+    $ddBytes[$ddBytes.Length - 1] = $ddBytes[$ddBytes.Length - 1] -bxor 1
+    [IO.File]::WriteAllBytes((Join-Path $work "message-bad.p7d"), $ddBytes)
+    Check "cms digest-verify rejects tampered digest" ((Get-GostExitCode cms digest-verify message-bad.p7d) -ne 0)
+
     if ($TestCryptoProEncrypt) {
         Write-Host "`n--- CryptoPro encrypts to gostcp certificates; gostcp decrypts ---"
         foreach ($case in @(

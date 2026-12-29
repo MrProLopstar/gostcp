@@ -10,7 +10,7 @@ TLS 1.2 с ГОСТ-шифрами (RFC 9189), работа с токенами/
 нативный графический интерфейс для токена (Win32/GDI, написан с нуля).
 Всё написано на чистом Rust, без проприетарных библиотек.
 
-Статус: **v0.20.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + CAdES-X Type 1/2 + CAdES-A + TLS 1.2 ГОСТ (RFC 9189, все три cipher suite) + PKCS#11 + GUI токена + все наборы параметров 256/512, фиксированный constant-time ECC-бэкенд)**. Лицензия: **MIT**.
+Статус: **v0.21.0 (ядро + CMS + TC26 CMS + PFX + CRL + OCSP + TSP/CAdES-T + CAdES-X Long/LT + CAdES-X Type 1/2 + CAdES-A + TLS 1.2 ГОСТ (RFC 9189, все три cipher suite) + PKCS#11 + GUI токена + отдельный `gostcp-ui.exe` без консоли (Win32/GDI, статический CRT, иконка и манифест, упаковка в zip) + все наборы параметров 256/512, фиксированный constant-time ECC-бэкенд)**. Лицензия: **MIT**.
 
 ---
 
@@ -38,7 +38,7 @@ TLS 1.2 с ГОСТ-шифрами (RFC 9189), работа с токенами/
 | Constant-time ECC-бэкенд: фиксированная ширина 8×64 бит, Montgomery-арифметика поля и порядка q, безветвевые формулы Якоби, равномерная лестница с фиксированным числом итераций (256/512), обращение по Ферма | `gostcp::gost::curve`, все операции с ключами, подписями, VKO, CMS, CRL, OCSP, TSP |
 | TLS 1.2 с ГОСТ-шифрами (RFC 9189): `TLS_GOSTR341112_256_WITH_KUZNYECHIK_CTR_OMAC` (`0xC100`), `..._MAGMA_CTR_OMAC` (`0xC101`) и `..._28147_CNT_IMIT` (`0xC102`); TLSTREE, KEG/KEG_28147 (VKO + KDF_TREE / Streebog-512 / CPDivers), KExp15/KImp15 и KExp28147/KImp28147, Streebog-256 PRF, EMS (RFC 7627), `Finished` (32/12 байт), клиентская аутентификация (`CertificateRequest`/`CertificateVerify`), записи CTR-ACPKM + OMAC и ГОСТ 28147-89 CNT + imitovstavka с key meshing; клиент и echo-сервер | `gostcp tls client`, `gostcp tls server` |
 | PKCS#11 (Cryptoki) через динамическую загрузку библиотеки (`rtpkcs11ecp`, `jcPKCS11-2`, `isbc_pkcs11_main` и др.): слоты/токены/механизмы, чтение и экспорт сертификатов (`CKO_CERTIFICATE`, `CKA_VALUE`), установка сертификата на токен (`C_CreateObject`), смена PIN (`C_SetPIN`), подпись приватным ключом на токене по `CKA_ID`/`CKA_LABEL` механизмами `CKM_GOSTR3410`, `CKM_GOSTR3410_512`, `CKM_GOSTR3410_WITH_GOSTR3411_2012_256/512`; загрузчик модулей написан с нуля (`LoadLibraryW`/`GetProcAddress`, `dlopen`/`dlsym`) | `gostcp pkcs11 slots`, `pkcs11 certs`, `pkcs11 sign`, `gostcp ui --module <dll>` |
-| Графический интерфейс токена (Windows, Win32/GDI с нуля, без сторонних GUI-библиотек): вкладка «Общие» — модуль PKCS#11, токен (название, производитель, модель, серийный номер, флаги, PIN-длина, механизмы); вкладка «Операции» — проверка токена, сертификаты в контейнере с просмотром и экспортом (PEM/DER), установка сертификата X.509 на токен, проверка и смена PIN | `gostcp ui [--module <dll>]` |
+| Графический интерфейс токена (Windows, Win32/GDI с нуля, без сторонних GUI-библиотек): вкладка «Общие» — модуль PKCS#11, токен (название, производитель, модель, серийный номер, флаги, PIN-длина, механизмы); вкладка «Операции» — проверка токена, сертификаты в контейнере с просмотром и экспортом (PEM/DER), установка сертификата X.509 на токен, проверка и смена PIN; отдельный исполняемый файл `gostcp-ui.exe` без консольного окна (запуск двойным кликом, `--module` или перетаскиванием DLL на exe) | `gostcp ui [--module <dll>]`, `gostcp-ui.exe [--module <dll>]` |
 
 ### Проверено эталонными векторами и реальным КриптоПро CSP
 
@@ -86,11 +86,17 @@ TLS 1.2 с ГОСТ-шифрами (RFC 9189), работа с токенами/
 ## Сборка и тесты
 
 ```powershell
-cargo build --release        # бинарник: target\release\gostcp.exe
+cargo build --release        # target\release\gostcp.exe (CLI) и target\release\gostcp-ui.exe (GUI без консоли)
 cargo test                   # 70 тестов в debug (2 теста RFC 9548 помечены ignored из-за скорости)
 cargo test --release         # все 72 теста, ~3 с
 pwsh -File scripts\interop-cryptopro.ps1 -TestCryptoProEncrypt   # 116 кросс-проверок с КриптоПро
+pwsh -File scripts\package-windows.ps1   # портативный zip: dist\gostcp-<версия>-windows-x64.zip
 ```
+
+Для Windows MSVC в `.cargo/config.toml` включён статический CRT (`+crt-static`), поэтому
+`gostcp.exe` и `gostcp-ui.exe` не требуют установленного Visual C++ Redistributable — только
+системные DLL Windows. `scripts\package-windows.ps1` собирает release, кладёт в архив оба exe,
+`README.md` и `LICENSE`, а рядом пишет `.sha256`.
 
 Для скрипта нужен установленный КриптоПро CSP (`csptest.exe`, путь по умолчанию
 `C:\Program Files\Crypto Pro\CSP\csptest.exe`, можно передать `-CspTest`). По умолчанию используются
@@ -191,7 +197,12 @@ gostcp pkcs11 sign --module rtPKCS11ECP.dll --slot 1 --pin 123456 --id 0102 --da
 
 # 14. Графический интерфейс для работы с токеном (Windows)
 gostcp ui --module "C:\Program Files\Crypto Pro\CSP\rtpkcs11ecp.dll"
+gostcp-ui.exe --module "C:\Program Files\Crypto Pro\CSP\rtpkcs11ecp.dll"   # без консольного окна
+gostcp-ui.exe                                                              # выбрать модуль кнопкой «Обзор…»
 ```
+
+`gostcp-ui.exe` можно запускать двойным кликом (модуль выбирается в окне) или перетащить на него
+DLL модуля PKCS#11.
 
 Пароль можно не указывать в командной строке (чтобы он не попал в историю), а задать переменной
 окружения `GOSTCP_PASSWORD`. Команды, читающие приватный ключ и PFX, используют глобальный
@@ -427,10 +438,17 @@ src/
   tls.rs                TLS 1.2 с ГОСТ-шифрами (RFC 9189): handshake, TLSTREE, KEG, записи CTR-ACPKM-OMAC и CNT-IMIT
   pkcs11.rs             PKCS#11: загрузка модуля, слоты/токены/механизмы, сертификаты, подпись ГОСТ
   gui.rs                графический интерфейс токена на Win32/GDI (Windows, с нуля)
+  bin/gostcp-ui.rs      отдельный GUI-бинарник без консоли (windows_subsystem)
   pem.rs                PEM
   main.rs               CLI (clap)
+assets/
+  gostcp.ico            иконка приложения (нарисована с нуля)
+  gostcp.manifest       манифест Windows (comctl32 v6, DPI, supportedOS)
+build.rs                встраивание иконки, манифеста и версии в exe (winresource)
+.cargo/config.toml      статический CRT для Windows MSVC
 scripts/
   interop-cryptopro.ps1   кросс-проверка с КриптоПро CSP (116 проверок)
+  package-windows.ps1     сборка портативного zip с exe, README и LICENSE
 ```
 
 ## Дорожная карта
@@ -458,6 +476,7 @@ scripts/
 - [x] TLS 1.2 с ГОСТ-шифрами (RFC 9189): все три cipher suite (Кузнечик/Магма CTR-OMAC и 28147 CNT-IMIT), TLSTREE, KEG/KEG_28147, KExp15/KExp28147, EMS, Finished, клиентская аутентификация; векторы RFC 9189 (A.1 и A.2) и локальные client/server-тесты
 - [x] PKCS#11: динамическая загрузка модуля, слоты/токены/механизмы, сертификаты, установка сертификата, смена PIN, подпись ГОСТ R 34.10-2012 (256/512, raw и with-hash)
 - [x] GUI токена `gostcp ui` на Win32/GDI с нуля: «Общие» (модуль/токен/механизмы), «Операции» (проверка, сертификаты, экспорт, установка сертификата, PIN)
+- [x] отдельный `gostcp-ui.exe` без консоли, иконка/манифест/версия в PE-ресурсах, статический CRT и упаковка портативного zip
 - [ ] TLS 1.3 (ГОСТ)
 
 **M3 — инфраструктура**

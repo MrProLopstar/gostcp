@@ -163,6 +163,14 @@ mod win {
         fn PostQuitMessage(code: INT);
         fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> HCURSOR;
         fn LoadIconW(instance: HINSTANCE, name: *const u16) -> HICON;
+        fn LoadImageW(
+            instance: HINSTANCE,
+            name: *const u16,
+            typ: UINT,
+            cx: INT,
+            cy: INT,
+            flags: UINT,
+        ) -> *mut c_void;
         fn AdjustWindowRectEx(rect: *mut RECT, style: DWORD, menu: BOOL, ex_style: DWORD) -> BOOL;
         fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
         fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
@@ -229,6 +237,11 @@ mod win {
     const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
     const SW_HIDE: INT = 0;
     const SW_SHOW: INT = 5;
+    const IMAGE_ICON: UINT = 1;
+    const LR_DEFAULTSIZE: UINT = 0x0040;
+    const LR_SHARED: UINT = 0x8000;
+    const IDI_APPLICATION: *const u16 = 32512 as *const u16;
+    const APP_ICON_ID: *const u16 = 1 as *const u16;
 
     const WM_CREATE: UINT = 0x0001;
     const WM_DESTROY: UINT = 0x0002;
@@ -2176,6 +2189,36 @@ mod win {
                 }
                 GetModuleHandleW(null_mut())
             };
+            let icon = {
+                let h = LoadImageW(
+                    hinst,
+                    APP_ICON_ID,
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_DEFAULTSIZE | LR_SHARED,
+                );
+                if h.is_null() {
+                    LoadIconW(null_mut(), IDI_APPLICATION)
+                } else {
+                    h
+                }
+            };
+            let icon_sm = {
+                let h = LoadImageW(
+                    hinst,
+                    APP_ICON_ID,
+                    IMAGE_ICON,
+                    GetSystemMetrics(49),
+                    GetSystemMetrics(50),
+                    LR_SHARED,
+                );
+                if h.is_null() {
+                    icon
+                } else {
+                    h
+                }
+            };
             let cls_name = wide("GostcpTokenUi");
             let wc = WNDCLASSEXW {
                 cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
@@ -2184,12 +2227,12 @@ mod win {
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
                 h_instance: hinst,
-                h_icon: LoadIconW(null_mut(), 32512 as *const u16),
+                h_icon: icon,
                 h_cursor: LoadCursorW(null_mut(), 32512 as *const u16),
                 hbr_background: null_mut(),
                 lpsz_menu_name: null_mut(),
                 lpsz_class_name: cls_name.as_ptr(),
-                h_icon_sm: LoadIconW(null_mut(), 32512 as *const u16),
+                h_icon_sm: icon_sm,
             };
             if RegisterClassExW(&wc) == 0 {
                 return Err("GUI: RegisterClassExW failed".into());

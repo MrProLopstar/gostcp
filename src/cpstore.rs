@@ -137,6 +137,8 @@ mod regwin {
     type LSTATUS = i32;
     const HKEY_LOCAL_MACHINE: HKEY = 0x80000002u32 as i32 as isize;
     const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const KEY_DELETE: u32 = 0x00010000;
     const KEY_WOW64_32KEY: u32 = 0x0200;
     const KEY_WOW64_64KEY: u32 = 0x0100;
     const ERROR_SUCCESS: LSTATUS = 0;
@@ -172,6 +174,26 @@ mod regwin {
             data: *mut u8,
             data_len: *mut u32,
         ) -> LSTATUS;
+        fn RegCreateKeyExW(
+            hkey: HKEY,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam: u32,
+            sa: *const c_void,
+            result: *mut HKEY,
+            disposition: *mut u32,
+        ) -> LSTATUS;
+        fn RegSetValueExW(
+            hkey: HKEY,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> LSTATUS;
+        fn RegDeleteTreeW(hkey: HKEY, sub_key: *const u16) -> LSTATUS;
         fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut isize) -> i32;
         fn GetTokenInformation(
             token: isize,
@@ -413,6 +435,120 @@ mod regwin {
         Err(format!("контейнер реестра '{}' не найден", name))
     }
 
+    fn create_key(hkey: HKEY, subkey: &str, sam: u32) -> Result<Key, String> {
+        let w = wide(subkey);
+        let mut h: HKEY = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                hkey,
+                w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                sam,
+                std::ptr::null(),
+                &mut h,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("RegCreateKeyExW({}): error {}", subkey, rc));
+        }
+        Ok(Key(h))
+    }
+
+    fn set_binary(key: &Key, name: &str, data: &[u8]) -> Result<(), String> {
+        let w = wide(name);
+        let rc = unsafe {
+            RegSetValueExW(key.0, w.as_ptr(), 0, REG_BINARY, data.as_ptr(), data.len() as u32)
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("RegSetValueExW({}): error {}", name, rc))
+        }
+    }
+
+    fn write_container_to_key(key: &Key, raw: &RawContainer) -> Result<(), String> {
+        set_binary(key, "header.key", &raw.header)?;
+        set_binary(key, "masks.key", &raw.masks)?;
+        set_binary(key, "primary.key", &raw.primary)?;
+        if let Some(v) = &raw.masks2 {
+            set_binary(key, "masks2.key", v)?;
+        }
+        if let Some(v) = &raw.primary2 {
+            set_binary(key, "primary2.key", v)?;
+        }
+        if let Some(v) = &raw.name {
+            set_binary(key, "name.key", v)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_registry_container(
+        name: &str,
+        raw: &RawContainer,
+        force: bool,
+    ) -> Result<String, String> {
+        let clean = name.trim();
+        if clean.is_empty() || clean.contains('\\') || clean.contains('/') || clean == "." || clean == ".." {
+            return Err("недопустимое имя контейнера реестра".into());
+        }
+        let sid = current_user_sid()?;
+        let keys_path = format!(
+            "SOFTWARE\\WOW6432Node\\Crypto Pro\\Settings\\Users\\{}\\Keys",
+            sid
+        );
+        let full_path = format!("{}\\{}", keys_path, clean);
+        let sam = KEY_READ | KEY_WRITE | KEY_DELETE;
+        if open_key(HKEY_LOCAL_MACHINE, &full_path, KEY_READ).is_some() {
+            if !force {
+                return Err(format!(
+                    "контейнер реестра '{}' уже существует (используйте --force для перезаписи)",
+                    clean
+                ));
+            }
+            if let Some(parent) = open_key(HKEY_LOCAL_MACHINE, &keys_path, sam) {
+                let wname = wide(clean);
+                let rc = unsafe { RegDeleteTreeW(parent.0, wname.as_ptr()) };
+                if rc != ERROR_SUCCESS && rc != 2 {
+                    return Err(format!("RegDeleteTreeW({}): error {}", clean, rc));
+                }
+            }
+        }
+        // Make sure the Keys parent exists (create it if missing).
+        let _keys = create_key(HKEY_LOCAL_MACHINE, &keys_path, sam)?;
+        let ckey = create_key(HKEY_LOCAL_MACHINE, &full_path, sam)?;
+        write_container_to_key(&ckey, raw)?;
+        Ok(format!("HKLM\\{}", full_path))
+    }
+
+    pub fn delete_registry_container(name: &str) -> Result<(), String> {
+        let clean = name.trim();
+        if clean.is_empty() || clean.contains('\\') || clean.contains('/') || clean == "." || clean == ".." {
+            return Err("недопустимое имя контейнера реестра".into());
+        }
+        let sid = current_user_sid()?;
+        let keys_path = format!(
+            "SOFTWARE\\WOW6432Node\\Crypto Pro\\Settings\\Users\\{}\\Keys",
+            sid
+        );
+        let Some(parent) = open_key(
+            HKEY_LOCAL_MACHINE,
+            &keys_path,
+            KEY_READ | KEY_WRITE | KEY_DELETE,
+        ) else {
+            return Err("ветка контейнеров реестра не найдена".into());
+        };
+        let wname = wide(clean);
+        let rc = unsafe { RegDeleteTreeW(parent.0, wname.as_ptr()) };
+        if rc == ERROR_SUCCESS || rc == 2 {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteTreeW({}): error {}", clean, rc))
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -532,10 +668,65 @@ mod regwin {
     pub fn read_registry_by_name(_name: &str) -> Result<RawContainer, String> {
         Err("реестр CryptoPro доступен только в Windows".into())
     }
+    pub fn save_registry_container(
+        _name: &str,
+        _raw: &RawContainer,
+        _force: bool,
+    ) -> Result<String, String> {
+        Err("реестр CryptoPro доступен только в Windows".into())
+    }
+    pub fn delete_registry_container(_name: &str) -> Result<(), String> {
+        Err("реестр CryptoPro доступен только в Windows".into())
+    }
 }
 
 pub fn scan_registry() -> Vec<StoreEntry> {
     regwin::scan_registry()
+}
+
+pub fn save_registry_container(
+    name: &str,
+    raw: &RawContainer,
+    force: bool,
+) -> Result<String, String> {
+    regwin::save_registry_container(name, raw, force)
+}
+
+pub fn delete_registry_container(name: &str) -> Result<(), String> {
+    regwin::delete_registry_container(name)
+}
+
+/// Write the six container files into a new/empty folder (or overwrite with `force`).
+pub fn export_container_to_dir(raw: &RawContainer, dir: &Path, force: bool) -> Result<(), String> {
+    if dir.exists() {
+        let non_empty = std::fs::read_dir(dir)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false);
+        if non_empty && !force {
+            return Err(format!(
+                "папка {} уже существует и не пуста (используйте --force)",
+                dir.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    let write = |name: &str, data: &[u8]| -> Result<(), String> {
+        std::fs::write(dir.join(name), data)
+            .map_err(|e| format!("{}\\{}: {}", dir.display(), name, e))
+    };
+    write("header.key", &raw.header)?;
+    write("masks.key", &raw.masks)?;
+    write("primary.key", &raw.primary)?;
+    if let Some(v) = &raw.masks2 {
+        write("masks2.key", v)?;
+    }
+    if let Some(v) = &raw.primary2 {
+        write("primary2.key", v)?;
+    }
+    if let Some(v) = &raw.name {
+        write("name.key", v)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

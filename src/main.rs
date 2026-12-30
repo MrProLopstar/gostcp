@@ -2839,6 +2839,42 @@ enum CpstoreCmd {
         #[arg(short, long)]
         force: bool,
     },
+    /// Save a container's six files from disk/registry/token into a folder
+    ExportContainer {
+        /// Container ID from `gostcp cpstore list`
+        #[arg(long)]
+        id: String,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Token PIN (used only if required by the token)
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Import a container into the registry (CryptoPro user container branch)
+    ImportRegistry {
+        /// Source container ID from `gostcp cpstore list`
+        #[arg(long)]
+        id: String,
+        /// Registry key name under ...\Crypto Pro\Settings\Users\<SID>\Keys
+        #[arg(long)]
+        name: String,
+        /// Token PIN (used only if the source is a token)
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Delete a container from the CryptoPro registry branch (requires --yes)
+    DeleteRegistry {
+        /// Registry container key name
+        #[arg(long)]
+        name: String,
+        /// Confirm deletion
+        #[arg(long)]
+        yes: bool,
+    },
     /// Sign a file with the key from a CryptoPro container (CAdES-BES)
     Sign {
         /// Container ID from `gostcp cpstore list`
@@ -2954,6 +2990,41 @@ fn run_cpstore(cmd: CpstoreCmd) -> Result<(), String> {
             println!("Источник  : {}", source_name);
             println!("Субъект   : {}", cert.subject.to_string_ldap());
             println!("Сохранено : {}", out.display());
+            Ok(())
+        }
+        CpstoreCmd::ExportContainer {
+            id,
+            out,
+            pin,
+            force,
+        } => {
+            let raw = cpstore::load_by_id(&id, pin.as_deref())?;
+            let info = raw.info()?;
+            cpstore::export_container_to_dir(&raw, &out, force)?;
+            println!("Контейнер : {}", info.name);
+            println!("Файлов    : {}", if raw.masks2.is_some() { 6 } else { 4 });
+            println!("Сохранено : {}", out.display());
+            Ok(())
+        }
+        CpstoreCmd::ImportRegistry {
+            id,
+            name,
+            pin,
+            force,
+        } => {
+            let raw = cpstore::load_by_id(&id, pin.as_deref())?;
+            let info = raw.info()?;
+            let path = cpstore::save_registry_container(&name, &raw, force)?;
+            println!("Контейнер : {}", info.name);
+            println!("Реестр    : {}", path);
+            Ok(())
+        }
+        CpstoreCmd::DeleteRegistry { name, yes } => {
+            if !yes {
+                return Err("для удаления контейнера из реестра укажите --yes".into());
+            }
+            cpstore::delete_registry_container(&name)?;
+            println!("Удалён контейнер реестра: {}", name);
             Ok(())
         }
         CpstoreCmd::Sign {

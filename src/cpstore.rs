@@ -999,9 +999,9 @@ pub fn scan_pkcs11(module_path: &str, pin: Option<&str>) -> Vec<StoreEntry> {
     out
 }
 
-/// Unified scan: CryptoPro containers (disk, registry, token), PKCS#11
-/// certificates, and Windows certificate store entries not already matched to
-/// an available container.
+/// Unified scan for the Operations tab: only real key containers available
+/// on disk, in the registry, on tokens (CryptoPro PC/SC) and PKCS#11 objects.
+/// Certificate-store leftovers without containers are not shown here.
 pub fn scan_all(
     custom_disk: &[PathBuf],
     pin: Option<&str>,
@@ -1015,21 +1015,5 @@ pub fn scan_all(
         out.extend(t);
     }
     out.extend(scan_pkcs11(pkcs11_module, pin));
-    if let Ok(win) = scan_windows_certs(custom_disk, pin) {
-        for e in win {
-            let already = e.info.cert_der.as_deref().map_or(false, |d| {
-                out.iter().any(|x| x.info.cert_der.as_deref() == Some(d))
-            });
-            if !already {
-                // Windows-only certificate has no CryptoPro/PKCS#11 key container.
-                let mut entry = e;
-                if entry.key_error.is_none() {
-                    entry.key_error = Some("ключ доступен только через Windows-хранилище".into());
-                }
-                entry.raw = RawContainer::default();
-                out.push(entry);
-            }
-        }
-    }
     out
 }

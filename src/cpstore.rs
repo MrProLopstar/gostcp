@@ -12,6 +12,7 @@ pub enum Carrier {
     Registry,
     Token,
     Windows,
+    Pkcs11,
 }
 
 impl Carrier {
@@ -21,6 +22,7 @@ impl Carrier {
             Carrier::Registry => "registry",
             Carrier::Token => "token",
             Carrier::Windows => "windows",
+            Carrier::Pkcs11 => "pkcs11",
         }
     }
     pub fn label(self) -> &'static str {
@@ -28,7 +30,8 @@ impl Carrier {
             Carrier::Disk => "Диск",
             Carrier::Registry => "Реестр",
             Carrier::Token => "Токен",
-            Carrier::Windows => "Сертификаты Windows",
+            Carrier::Windows => "Windows",
+            Carrier::Pkcs11 => "PKCS#11",
         }
     }
 }
@@ -927,5 +930,106 @@ pub fn scan_carrier(carrier: Carrier, custom_disk: &[PathBuf], pin: Option<&str>
         Carrier::Registry => Ok(scan_registry()),
         Carrier::Token => scan_tokens(pin),
         Carrier::Windows => scan_windows_certs(custom_disk, pin),
+        Carrier::Pkcs11 => Ok(Vec::new()),
     }
+}
+
+/// Certificates exposed by the loaded PKCS#11 module (all slots with a token).
+pub fn scan_pkcs11(module_path: &str, pin: Option<&str>) -> Vec<StoreEntry> {
+    if module_path.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(module) = crate::pkcs11::Module::load(Path::new(module_path)) else {
+        return Vec::new();
+    };
+    let Ok(slots) = module.slots(true) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    for s in slots {
+        let Some(token) = &s.token else { continue };
+        let Ok(mut session) = module.open_session(s.id, true) else {
+            continue;
+        };
+        if let Some(pin) = pin {
+            if !pin.is_empty() {
+                let _ = session.login_user(pin);
+            }
+        }
+        let Ok(certs) = session.list_certificates() else {
+            continue;
+        };
+        for c in certs {
+            index += 1;
+            let Some(cert) = c.certificate.clone() else {
+                continue;
+            };
+            let name = if !c.label.is_empty() {
+                c.label.clone()
+            } else {
+                cert.subject
+                    .attrs
+                    .iter()
+                    .find(|(oid, _)| oid == "2.5.4.3")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| format!("PKCS#11 certificate {}", index))
+            };
+            let info = ContainerInfo {
+                name,
+                cert_der: Some(c.der.clone()),
+                certificate: Some(cert.clone()),
+                curve: Some(cert.public_key.curve),
+                key_kind: KeyKind::Unknown,
+                primary_fp: None,
+            };
+            out.push(StoreEntry {
+                id: format!("pkcs11:{}:{}", s.id, index),
+                carrier: Carrier::Pkcs11,
+                location: format!("PKCS#11: {} (слот {})", token.label, s.id),
+                raw: RawContainer::default(),
+                info,
+                key_error: Some(
+                    "подпись через PKCS#11-модуль в GUI не реализована (см. gostcp pkcs11 sign)"
+                        .into(),
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// Unified scan: CryptoPro containers (disk, registry, token), PKCS#11
+/// certificates, and Windows certificate store entries not already matched to
+/// an available container.
+pub fn scan_all(
+    custom_disk: &[PathBuf],
+    pin: Option<&str>,
+    pkcs11_module: &str,
+) -> Vec<StoreEntry> {
+    let mut roots = default_disk_roots();
+    roots.extend(custom_disk.iter().cloned());
+    let mut out = scan_disk(&roots);
+    out.extend(scan_registry());
+    if let Ok(t) = scan_tokens(pin) {
+        out.extend(t);
+    }
+    out.extend(scan_pkcs11(pkcs11_module, pin));
+    if let Ok(win) = scan_windows_certs(custom_disk, pin) {
+        for e in win {
+            let already = e.info.cert_der.as_deref().map_or(false, |d| {
+                out.iter().any(|x| x.info.cert_der.as_deref() == Some(d))
+            });
+            if !already {
+                // Windows-only certificate has no CryptoPro/PKCS#11 key container.
+                let mut entry = e;
+                if entry.key_error.is_none() {
+                    entry.key_error = Some("ключ доступен только через Windows-хранилище".into());
+                }
+                entry.raw = RawContainer::default();
+                out.push(entry);
+            }
+        }
+    }
+    out
 }

@@ -315,6 +315,42 @@ enum Pkcs11Cmd {
         #[arg(short, long)]
         force: bool,
     },
+    /// Change the user PIN on a PKCS#11 token
+    SetPin {
+        /// Path to PKCS#11 module (DLL/SO/dylib)
+        #[arg(long)]
+        module: PathBuf,
+        /// Slot ID (see `gostcp pkcs11 slots`)
+        #[arg(long)]
+        slot: u64,
+        /// Current user PIN
+        #[arg(long)]
+        old_pin: String,
+        /// New user PIN
+        #[arg(long)]
+        new_pin: String,
+    },
+    /// Install an X.509 certificate onto a PKCS#11 token (C_CreateObject)
+    InstallCert {
+        /// Path to PKCS#11 module (DLL/SO/dylib)
+        #[arg(long)]
+        module: PathBuf,
+        /// Slot ID (see `gostcp pkcs11 slots`)
+        #[arg(long)]
+        slot: u64,
+        /// User PIN (or GOSTCP_PKCS11_PIN)
+        #[arg(long, env = "GOSTCP_PKCS11_PIN", hide_env_values = true)]
+        pin: Option<String>,
+        /// Certificate file (PEM or DER)
+        #[arg(long)]
+        cert: PathBuf,
+        /// CKA_ID in hex
+        #[arg(long)]
+        id: Option<String>,
+        /// CKA_LABEL
+        #[arg(long)]
+        label: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3187,6 +3223,48 @@ fn run_pkcs11(cmd: Pkcs11Cmd) -> Result<(), String> {
                     println!("  Saved  : {}", path.display());
                 }
             }
+            Ok(())
+        }
+        Pkcs11Cmd::SetPin {
+            module,
+            slot,
+            old_pin,
+            new_pin,
+        } => {
+            let module = pkcs11::Module::load(&module)?;
+            let session = module.open_session(slot, false)?;
+            session.set_pin(&old_pin, &new_pin)?;
+            println!("PIN изменён на слоте {}", slot);
+            Ok(())
+        }
+        Pkcs11Cmd::InstallCert {
+            module,
+            slot,
+            pin,
+            cert,
+            id,
+            label,
+        } => {
+            let cert_obj = load_cert(&cert)?;
+            let der = cert_obj.raw.clone();
+            let id_bytes = match &id {
+                Some(s) => Some(
+                    hex::decode(s.replace([' ', ':', '-'], ""))
+                        .map_err(|e| format!("неверный --id (hex): {}", e))?,
+                ),
+                None => None,
+            };
+            let module = pkcs11::Module::load(&module)?;
+            let handle = module.import_certificate(
+                slot,
+                pin.as_deref().unwrap_or(""),
+                &cert_obj,
+                &der,
+                id_bytes.as_deref(),
+                label.as_deref(),
+            )?;
+            println!("Сертификат установлен на токен (объект {})", handle);
+            println!("Субъект: {}", cert_obj.subject.to_string_ldap());
             Ok(())
         }
         Pkcs11Cmd::Sign {

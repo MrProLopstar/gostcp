@@ -466,7 +466,6 @@ mod win {
     enum Tab {
         General,
         Operations,
-        CryptoPro,
     }
 
     #[derive(Clone, Copy)]
@@ -551,7 +550,6 @@ mod win {
         btn_export: HWND,
         tab_general: HWND,
         tab_ops: HWND,
-        tab_cp: HWND,
         cp_source: HWND,
         cp_pin_edit: HWND,
         cp_list: HWND,
@@ -583,7 +581,6 @@ mod win {
         cp_selected: Option<usize>,
         cp_source: usize,
         cp_custom_dirs: Vec<std::path::PathBuf>,
-        cp_loaded: Option<cpstore::Carrier>,
         cp_detached: bool,
         status: Option<(MsgKind, String)>,
         status_tab: Tab,
@@ -657,7 +654,6 @@ mod win {
                 cp_selected: None,
                 cp_source: 0,
                 cp_custom_dirs: Vec::new(),
-                cp_loaded: None,
                 cp_detached: false,
                 status: None,
                 status_tab: Tab::General,
@@ -677,7 +673,6 @@ mod win {
                     btn_export: null_mut(),
                     tab_general: null_mut(),
                     tab_ops: null_mut(),
-                    tab_cp: null_mut(),
                     cp_source: null_mut(),
                     cp_pin_edit: null_mut(),
                     cp_list: null_mut(),
@@ -772,33 +767,17 @@ mod win {
             );
             self.controls.tab_ops = self.ctrl(
                 "BUTTON",
-                "Операции PKCS#11",
+                "Операции",
                 btn_style,
                 0,
                 134,
                 44,
-                150,
+                108,
                 28,
                 ID_TAB_OPS,
                 self.fonts.ui,
             );
-            self.controls.tab_cp = self.ctrl(
-                "BUTTON",
-                "КриптоПро",
-                btn_style,
-                0,
-                292,
-                44,
-                140,
-                28,
-                ID_TAB_CP,
-                self.fonts.ui,
-            );
-            self.controls.tabs = vec![
-                self.controls.tab_general,
-                self.controls.tab_ops,
-                self.controls.tab_cp,
-            ];
+            self.controls.tabs = vec![self.controls.tab_general, self.controls.tab_ops];
             self.controls.buttons.extend(self.controls.tabs.clone());
 
             // General tab
@@ -1037,7 +1016,7 @@ mod win {
                 "Обновить",
                 btn_style,
                 0,
-                244,
+                28,
                 122,
                 96,
                 28,
@@ -1049,7 +1028,7 @@ mod win {
                 "Папка…",
                 btn_style,
                 0,
-                348,
+                132,
                 122,
                 92,
                 28,
@@ -1061,9 +1040,9 @@ mod win {
                 "",
                 edit_style | ES_PASSWORD,
                 edge,
-                528,
+                312,
                 124,
-                100,
+                110,
                 24,
                 ID_CP_PIN,
                 self.fonts.ui,
@@ -1117,7 +1096,6 @@ mod win {
                 self.fonts.ui,
             );
             self.controls.cp = vec![
-                self.controls.cp_source,
                 cp_refresh,
                 cp_folder,
                 self.controls.cp_pin_edit,
@@ -1126,6 +1104,7 @@ mod win {
                 self.controls.btn_cp_sign,
                 self.controls.cp_detached,
             ];
+            self.controls.ops = self.controls.cp.clone();
             self.controls.buttons.extend([
                 cp_refresh,
                 cp_folder,
@@ -1212,7 +1191,6 @@ mod win {
         unsafe fn update_visibility(&self) {
             let show_general = !self.modal_pin && self.tab == Tab::General;
             let show_ops = !self.modal_pin && self.tab == Tab::Operations;
-            let show_cp = !self.modal_pin && self.tab == Tab::CryptoPro;
             for &h in &self.controls.general {
                 let visible = if h == self.controls.token_combo {
                     show_general && !self.token_slot_ids.is_empty()
@@ -1225,18 +1203,25 @@ mod win {
                 ShowWindow(h, if show_ops { SW_SHOW } else { SW_HIDE });
             }
             for &h in &self.controls.cp {
-                let visible = if h == self.controls.cp_pin_edit {
-                    show_cp && (self.cp_source == 2 || self.cp_source == 3)
-                } else {
-                    show_cp
-                };
-                ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
+                ShowWindow(h, if show_ops { SW_SHOW } else { SW_HIDE });
             }
             for &h in &self.controls.tabs {
                 ShowWindow(h, if self.modal_pin { SW_HIDE } else { SW_SHOW });
             }
             for &h in &self.controls.modal {
                 ShowWindow(h, if self.modal_pin { SW_SHOW } else { SW_HIDE });
+            }
+            // Legacy PKCS#11-only controls (not part of the unified Operations tab).
+            for &h in &[
+                self.controls.cert_list,
+                self.controls.btn_export,
+                self.controls.cert_id_edit,
+                self.controls.cert_label_edit,
+                self.controls.pin_edit,
+            ] {
+                if !h.is_null() {
+                    ShowWindow(h, SW_HIDE);
+                }
             }
         }
 
@@ -1263,97 +1248,64 @@ mod win {
         }
 
         unsafe fn cp_refresh(&mut self) {
-            let carrier = match self.cp_source {
-                0 => cpstore::Carrier::Disk,
-                1 => cpstore::Carrier::Registry,
-                2 => cpstore::Carrier::Token,
-                _ => cpstore::Carrier::Windows,
-            };
             let pin = get_text(self.controls.cp_pin_edit);
             let pin_opt = if pin.is_empty() {
                 None
             } else {
                 Some(pin.as_str())
             };
-            let res = cpstore::scan_carrier(carrier, &self.cp_custom_dirs, pin_opt);
+            let entries = cpstore::scan_all(&self.cp_custom_dirs, pin_opt, &self.module_path);
             SendMessageW(self.controls.cp_list, LB_RESETCONTENT, 0, 0);
             self.cp_entries.clear();
             self.cp_selected = None;
             EnableWindow(self.controls.btn_cp_export, 0);
             EnableWindow(self.controls.btn_cp_sign, 0);
-            self.cp_loaded = Some(carrier);
-            match res {
-                Ok(entries) => {
-                    let n = entries.len();
-                    for e in &entries {
-                        let subject = e
-                            .info
-                            .certificate
-                            .as_ref()
-                            .map(cert_short_name)
-                            .unwrap_or_else(|| "нет сертификата".to_string());
-                        let line = format!("{}  —  {}", e.info.name, subject);
-                        add_list_item(self.controls.cp_list, &line);
-                    }
-                    self.cp_entries = entries;
-                    if n > 0 {
-                        SendMessageW(self.controls.cp_list, LB_SETCURSEL, 0, 0);
-                        self.cp_selected = Some(0);
-                        let has_cert = self.cp_entries[0].info.certificate.is_some();
-                        let signable = cp_signable(&self.cp_entries[0]);
-                        EnableWindow(self.controls.btn_cp_export, if has_cert { 1 } else { 0 });
-                        EnableWindow(self.controls.btn_cp_sign, if signable { 1 } else { 0 });
-                    } else {
-                        EnableWindow(self.controls.btn_cp_export, 0);
-                        EnableWindow(self.controls.btn_cp_sign, 0);
-                    }
-                    if carrier == cpstore::Carrier::Disk
-                        && n == 0
-                        && self.cp_custom_dirs.is_empty()
-                    {
-                        self.set_status(
-                            MsgKind::Info,
-                            "Диск: контейнеры не найдены; нажмите «Папка…» и укажите папку с контейнерами",
-                        );
-                    } else if carrier == cpstore::Carrier::Registry && n == 0 {
-                        self.set_status(
-                            MsgKind::Info,
-                            "Реестр: контейнеры не найдены (ветка Crypto Pro\\Settings\\Users\\<SID>\\Keys)",
-                        );
-                    } else if carrier == cpstore::Carrier::Token
-                        && self.cp_entries.iter().any(|e| e.key_error.is_some())
-                    {
-                        self.set_status(
-                            MsgKind::Info,
-                            format!(
-                                "Токен: найдено контейнеров: {}; для ключей укажите PIN токена и нажмите «Обновить»",
-                                n
-                            ),
-                        );
-                    } else if carrier == cpstore::Carrier::Windows {
-                        let signable = self.cp_entries.iter().filter(|e| cp_signable(e)).count();
-                        if n == 0 {
-                            self.set_status(
-                                MsgKind::Info,
-                                "Windows: сертификаты не найдены в хранилище «Личное»",
-                            );
-                        } else {
-                            self.set_status(
-                                MsgKind::Ok,
-                                format!(
-                                    "Windows: сертификатов: {}; доступно для подписи: {}",
-                                    n, signable
-                                ),
-                            );
-                        }
-                    } else {
-                        self.set_status(
-                            MsgKind::Ok,
-                            format!("{}: найдено контейнеров: {}", carrier.label(), n),
-                        );
-                    }
-                }
-                Err(e) => self.set_status(MsgKind::Err, e),
+            let n = entries.len();
+            for e in &entries {
+                let subject = e
+                    .info
+                    .certificate
+                    .as_ref()
+                    .map(cert_short_name)
+                    .unwrap_or_else(|| "нет сертификата".to_string());
+                let line = format!("[{}] {} — {}", e.carrier.label(), e.info.name, subject);
+                add_list_item(self.controls.cp_list, &line);
+            }
+            self.cp_entries = entries;
+            if n > 0 {
+                SendMessageW(self.controls.cp_list, LB_SETCURSEL, 0, 0);
+                self.cp_selected = Some(0);
+                let has_cert = self.cp_entries[0].info.certificate.is_some();
+                let signable = cp_signable(&self.cp_entries[0]);
+                EnableWindow(self.controls.btn_cp_export, if has_cert { 1 } else { 0 });
+                EnableWindow(self.controls.btn_cp_sign, if signable { 1 } else { 0 });
+            }
+            let signable = self.cp_entries.iter().filter(|e| cp_signable(e)).count();
+            let has_token_error = self
+                .cp_entries
+                .iter()
+                .any(|e| e.carrier == cpstore::Carrier::Token && e.key_error.is_some());
+            if n == 0 {
+                self.set_status(
+                    MsgKind::Info,
+                    "Контейнеры и сертификаты не найдены; нажмите «Обновить» или «Папка…»",
+                );
+            } else if has_token_error && signable == 0 && pin_opt.is_none() {
+                self.set_status(
+                    MsgKind::Info,
+                    format!(
+                        "Найдено: {}; для ключей на токене укажите PIN токена и нажмите «Обновить»",
+                        n
+                    ),
+                );
+            } else {
+                self.set_status(
+                    MsgKind::Ok,
+                    format!(
+                        "Найдено контейнеров и сертификатов: {}; доступно для подписи: {}",
+                        n, signable
+                    ),
+                );
             }
         }
 
@@ -1649,24 +1601,10 @@ mod win {
                     st.invalidate();
                 });
             }
-            Action::TabOps => {
+            Action::TabOps | Action::TabCp => {
                 take_state(|st| {
                     st.tab = Tab::Operations;
-                    st.update_visibility();
-                    st.invalidate();
-                });
-            }
-            Action::TabCp => {
-                take_state(|st| {
-                    st.tab = Tab::CryptoPro;
-                    let carrier = match st.cp_source {
-                        0 => cpstore::Carrier::Disk,
-                        1 => cpstore::Carrier::Registry,
-                        _ => cpstore::Carrier::Token,
-                    };
-                    if st.cp_loaded != Some(carrier) {
-                        st.cp_refresh();
-                    }
+                    st.cp_refresh();
                     st.update_visibility();
                     st.invalidate();
                 });
@@ -1893,8 +1831,6 @@ mod win {
                         if !st.cp_custom_dirs.contains(&pb) {
                             st.cp_custom_dirs.push(pb);
                         }
-                        st.cp_source = 0;
-                        SendMessageW(st.controls.cp_source, CB_SETCURSEL, 0, 0);
                         st.cp_refresh();
                         st.update_visibility();
                         st.invalidate();
@@ -2292,215 +2228,19 @@ mod win {
     }
 
     unsafe fn paint_operations(hdc: HDC, st: &AppState) {
-        // Group 1: token
-        paint_group(hdc, st, 14, 86, 712, 74, "Токен");
-        let summary = match (&st.snapshot, st.selected_slot_info()) {
-            (None, _) => "Модуль не загружен. Откройте вкладку «Общие» и выберите модуль PKCS#11."
-                .to_string(),
-            (Some(_), Some(slot)) => match &slot.token {
-                Some(t) => format!(
-                    "{} — {} {}, серийный номер {}",
-                    t.label, t.manufacturer, t.model, t.serial
-                ),
-                None => "В выбранном слоте нет токена".to_string(),
-            },
-            _ => "Токен не выбран".to_string(),
-        };
+        paint_group(hdc, st, 14, 86, 712, 76, "Контейнеры и сертификаты");
         text_draw(
             hdc,
             st,
-            &summary,
-            28,
-            122,
-            574,
-            20,
-            st.fonts.ui,
-            C_TEXT,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-
-        // Group 2: certificates
-        paint_group(hdc, st, 14, 170, 712, 218, "Сертификаты PKCS#11");
-        if let Some(i) = st.selected_cert {
-            if let Some(c) = st.certs.get(i) {
-                let mut lines = Vec::new();
-                lines.push(format!(
-                    "ID: {}    Метка: {}",
-                    if c.id.is_empty() { "—".to_string() } else { hex::encode_upper(&c.id) },
-                    if c.label.is_empty() { "—" } else { &c.label }
-                ));
-                if let Some(cert) = &c.certificate {
-                    lines.push(format!("Субъект: {}", cert.subject.to_string_ldap()));
-                    lines.push(format!("Издатель: {}", cert.issuer.to_string_ldap()));
-                    lines.push(format!(
-                        "Серийный номер: {}    Кривая: {}",
-                        cert.serial_hex(),
-                        cert.public_key.curve.short_name()
-                    ));
-                } else {
-                    lines.push(format!("X.509: не разобран ({} байт DER)", c.der.len()));
-                }
-                let text = lines.join("\r\n");
-                text_draw(
-                    hdc,
-                    st,
-                    &text,
-                    28,
-                    318,
-                    684,
-                    66,
-                    st.fonts.small,
-                    C_TEXT,
-                    DT_LEFT | DT_WORDBREAK,
-                );
-            }
-        } else if !st.certs.is_empty() {
-            text_draw(
-                hdc,
-                st,
-                "Выберите сертификат в списке",
-                28,
-                318,
-                684,
-                20,
-                st.fonts.small,
-                C_MUTED,
-                DT_LEFT | DT_SINGLELINE,
-            );
-        } else {
-            let msg = if st.certs_loaded {
-                "PKCS#11-сертификаты на токене не найдены.\r\nСертификаты контейнеров КриптоПро — на вкладке «КриптоПро»."
-            } else {
-                "Нажмите «Посмотреть сертификаты» (при необходимости укажите PIN ниже).\r\nСертификаты контейнеров КриптоПро — на вкладке «КриптоПро»."
-            };
-            text_draw(
-                hdc,
-                st,
-                msg,
-                28,
-                318,
-                684,
-                44,
-                st.fonts.small,
-                C_MUTED,
-                DT_LEFT | DT_WORDBREAK,
-            );
-        }
-
-        // Group 3: install certificate
-        paint_group(hdc, st, 14, 398, 712, 96, "Сертификат на токен");
-        text_draw(
-            hdc,
-            st,
-            "ID (hex):",
-            28,
-            434,
-            60,
-            24,
-            st.fonts.ui,
-            C_TEXT,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        text_draw(
-            hdc,
-            st,
-            "Метка:",
-            222,
-            434,
-            56,
-            24,
-            st.fonts.ui,
-            C_TEXT,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        text_draw(
-            hdc,
-            st,
-            "X.509 (PEM/DER) записывается на токен через C_CreateObject",
-            28,
-            466,
-            440,
-            18,
-            st.fonts.small,
-            C_MUTED,
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-
-        // Group 4: PIN
-        paint_group(hdc, st, 14, 504, 712, 104, "PIN-код токена");
-        text_draw(
-            hdc,
-            st,
-            "PIN:",
-            28,
-            536,
-            40,
-            24,
-            st.fonts.ui,
-            C_TEXT,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        match &st.pin_status {
-            Some((kind, msg)) => {
-                let color = status_color(*kind);
-                text_draw(
-                    hdc,
-                    st,
-                    msg,
-                    28,
-                    574,
-                    684,
-                    24,
-                    st.fonts.small,
-                    color,
-                    DT_LEFT | DT_WORDBREAK,
-                );
-            }
-            None => {
-                text_draw(
-                    hdc,
-                    st,
-                    "PIN используется для входа на токен, просмотра закрытых объектов и смены PIN",
-                    28,
-                    574,
-                    684,
-                    24,
-                    st.fonts.small,
-                    C_MUTED,
-                    DT_LEFT | DT_WORDBREAK,
-                );
-            }
-        }
-    }
-
-    unsafe fn paint_cp(hdc: HDC, st: &AppState) {
-        paint_group(hdc, st, 14, 86, 712, 76, "Контейнеры КриптоПро");
-        text_draw(
-            hdc,
-            st,
-            "Источник:",
-            28,
+            "PIN токена:",
+            234,
             127,
-            64,
+            76,
             20,
             st.fonts.ui,
             C_TEXT,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        if st.cp_source == 2 || st.cp_source == 3 {
-            text_draw(
-                hdc,
-                st,
-                "PIN токена:",
-                446,
-                127,
-                78,
-                20,
-                st.fonts.ui,
-                C_TEXT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-        }
         paint_group(hdc, st, 14, 170, 712, 436, "Контейнер и сертификат");
         if let Some(e) = st.cp_current() {
             let mut lines = Vec::new();
@@ -2545,18 +2285,7 @@ mod win {
                 DT_LEFT | DT_WORDBREAK,
             );
         } else {
-            let msg = match st.cp_source {
-                0 => {
-                    if st.cp_custom_dirs.is_empty() {
-                        "Контейнеры не найдены. Нажмите «Папка…» и укажите папку с контейнерами КриптоПро (или «Обновить»)."
-                    } else {
-                        "В выбранных папках контейнеры не найдены. Нажмите «Папка…», чтобы добавить ещё одну папку."
-                    }
-                }
-                1 => "Контейнеры в реестре не найдены (HKLM\\SOFTWARE\\WOW6432Node\\Crypto Pro\\Settings\\Users\\<SID>\\Keys).\r\nСертификаты, установленные с привязкой REGISTRY, смотрите в источнике «Windows».",
-                2 => "Контейнеры на токене не найдены. Подключите токен и нажмите «Обновить».",
-                _ => "Сертификаты Windows не найдены в хранилище «Личное» (CurrentUser\\My).",
-            };
+            let msg = "Ничего не найдено. Нажмите «Обновить»; для дисковых контейнеров нажмите «Папка…» и укажите папку с контейнерами КриптоПро.";
             text_draw(
                 hdc,
                 st,
@@ -2674,7 +2403,6 @@ mod win {
             match st.tab {
                 Tab::General => paint_general(hdc, st),
                 Tab::Operations => paint_operations(hdc, st),
-                Tab::CryptoPro => paint_cp(hdc, st),
             }
         }
 
@@ -2718,10 +2446,9 @@ mod win {
         let id = dis.ctl_id as usize;
         let disabled = dis.item_state & ODS_DISABLED != 0;
         let pressed = dis.item_state & ODS_SELECTED != 0;
-        let is_tab = id == ID_TAB_GENERAL || id == ID_TAB_OPS || id == ID_TAB_CP;
+        let is_tab = id == ID_TAB_GENERAL || id == ID_TAB_OPS;
         let selected_tab = (id == ID_TAB_GENERAL && st.tab == Tab::General)
-            || (id == ID_TAB_OPS && st.tab == Tab::Operations)
-            || (id == ID_TAB_CP && st.tab == Tab::CryptoPro);
+            || (id == ID_TAB_OPS && st.tab == Tab::Operations);
         let is_toggle = id == ID_CP_DETACHED;
         let toggle_on = is_toggle && st.cp_detached;
         let (fill, border, text_color) = if (is_tab && selected_tab) || toggle_on {
